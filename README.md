@@ -31,7 +31,7 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/m/experience-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/m/experience-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/experience-dark.svg">
-  <img alt="Experience: Data Analyst at Rebecca Everlene Trust Company, Oct 2024 to May 2025. About 8,000 foundation records audited, about 6,300 sorted into a 12-month grant pipeline, about 80% submission-ready before deadlines." src="assets/experience-light.svg" width="100%">
+  <img alt="Experience: Data Analyst at Rebecca Everlene Trust Company, a nonprofit, Oct 2024 to May 2025. About 2,000 foundation profiles built, about 8,000 records audited, about 6,300 foundations segmented into a 12-month grant pipeline, and grant packages for about 80% of assigned foundations submission-ready before the project deadline." src="assets/experience-light.svg" width="100%">
 </picture>
 </p>
 
@@ -40,7 +40,7 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/m/citibike-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/m/citibike-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/citibike-dark.svg">
-  <img alt="Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 verified trips, 10 priority stations, 17.8% peak daily imbalance." src="assets/citibike-light.svg" width="100%">
+  <img alt="Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 trips after cleaning, 10 priority stations, 17.8% peak daily imbalance." src="assets/citibike-light.svg" width="100%">
 </picture>
 </p>
 
@@ -94,7 +94,7 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/m/toolkit-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/m/toolkit-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/toolkit-dark.svg">
-  <img alt="Toolkit: SQL, Python, pandas, matplotlib, seaborn, PostgreSQL, SQL Server, Azure SQL, MySQL, Alteryx, Talend, E/R Studio, Tableau, Power BI." src="assets/toolkit-light.svg" width="100%">
+  <img alt="Toolkit: SQL, Python, pandas, matplotlib, seaborn, PostgreSQL, SQL Server, Azure SQL, MySQL, Alteryx, Talend, E/R Studio, Tableau, Power BI, Google Sheets." src="assets/toolkit-light.svg" width="100%">
 </picture>
 </p>
 

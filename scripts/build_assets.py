@@ -578,15 +578,17 @@ def email_alert(t, x, y, w, delay):
 def experience(t, mobile):
     spec = dict(
         eyebrow="Experience", date="Oct 2024 – May 2025", title="Data Analyst",
-        subtitle="Rebecca Everlene Trust Company\u00a0· Chicago, USA (Remote)",
-        body=("Built a grants intelligence dataset from IRS 990 filings and foundation websites, then audited, "
-              "gap-analyzed and enriched it into submission-ready grant packages for the team."),
-        stats=[("~8,000", "records audited"), ("~6,300", "foundations segmented"), ("~80%", "packages ready early")],
+        subtitle="Rebecca Everlene Trust Company (Nonprofit)\u00a0· Chicago, USA (Remote)",
+        body=("Built structured Google Sheets profiles for ~2,000 grant-making foundations tracked as prospective "
+              "funders, extracting data from IRS 990 filings and foundation websites. Ran a missing-data gap "
+              "analysis across the full foundation dataset."),
+        stats=[("~8,000", "records audited"), ("~6,300", "foundations segmented"), ("~80%", "of assigned packages ready early")],
         tags=["Data extraction", "Data quality", "Gap analysis", "Segmentation"])
     return content_card(t, mobile, spec,
-                        "Experience: Data Analyst at Rebecca Everlene Trust Company, Oct 2024 to May 2025. About 8,000 "
-                        "records audited, about 6,300 foundations segmented into a 12-month grant pipeline, about 80% "
-                        "submission-ready ahead of deadlines.")
+                        "Experience: Data Analyst at Rebecca Everlene Trust Company, a nonprofit, Oct 2024 to May 2025. "
+                        "About 2,000 foundation profiles built, about 8,000 records audited, about 6,300 foundations "
+                        "segmented into a 12-month grant pipeline, and grant packages for about 80% of assigned "
+                        "foundations submission-ready before the project deadline.")
 
 
 def citibike(t, mobile):
@@ -594,15 +596,15 @@ def citibike(t, mobile):
         eyebrow="Featured project", date="Jun – Jul 2026", title="Jersey City Last-Mile Mobility",
         subtitle="A CitiBike demand and rebalancing analysis",
         body=("Which stations run out of bikes, and when? Cleaned 95,350 trips in pandas, modeled station flow "
-              "and imbalance in PostgreSQL, and mapped all 108 stations in Tableau with two city-separated "
-              "rebalancing routes."),
+              "and imbalance in PostgreSQL, mapped all 108 stations in Tableau, and recommended two rebalancing "
+              "routes, one each for Jersey City and Hoboken."),
         visual=ride_panel,
-        stats=[("94,689", "verified trips"), ("10", "priority stations"), ("17.8%", "peak daily imbalance")],
-        note=("Independent AI code review caught a NULL bug and a sign error in 44 of 81 stations, "
-              "both fixed before publishing."),
+        stats=[("94,689", "trips after cleaning"), ("10", "priority stations"), ("17.8%", "peak daily imbalance")],
+        note=("The station flow, imbalance, and coordinate views are defined once in PostgreSQL and shared by "
+              "the SQL analysis and the Tableau map export."),
         tags=["PostgreSQL", "Python (pandas)", "Tableau"])
     return content_card(t, mobile, spec,
-                        "Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 verified trips, "
+                        "Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 trips after cleaning, "
                         "10 priority stations, 17.8% peak daily imbalance. Members average 8 minute rides, casual "
                         "riders 15. Busiest station: Grove St PATH.")
 
@@ -667,7 +669,7 @@ def tracker(t, mobile):
 TOOLS = [("Query & code", ["SQL", "Python", "pandas", "matplotlib", "seaborn"]),
          ("Databases", ["PostgreSQL", "SQL Server", "Azure SQL", "MySQL"]),
          ("Prep & modeling", ["Alteryx", "Talend", "E/R Studio"]),
-         ("BI & visualization", ["Tableau", "Power BI"])]
+         ("BI & visualization", ["Tableau", "Power BI", "Google Sheets"])]
 TOOLS = [(head, [(name, RIBBON[i]) for name in items]) for i, (head, items) in enumerate(TOOLS)]
 
 
@@ -761,10 +763,11 @@ ALT = {
     "header": "Kumar Mehul, Data Analyst. SQL, Python, Tableau, Power BI.",
     "about": "About me, as a SQL query result: Kumar Mehul, Data Analyst, based in India and open to relocation. "
              "MS Information Systems, Northeastern University. Stack: SQL, Python, Tableau, Power BI.",
-    "experience": "Experience: Data Analyst at Rebecca Everlene Trust Company, Oct 2024 to May 2025. About 8,000 "
-                  "foundation records audited, about 6,300 sorted into a 12-month grant pipeline, about 80% "
-                  "submission-ready before deadlines.",
-    "citibike": "Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 verified trips, "
+    "experience": "Experience: Data Analyst at Rebecca Everlene Trust Company, a nonprofit, Oct 2024 to May 2025. "
+                  "About 2,000 foundation profiles built, about 8,000 records audited, about 6,300 foundations "
+                  "segmented into a 12-month grant pipeline, and grant packages for about 80% of assigned "
+                  "foundations submission-ready before the project deadline.",
+    "citibike": "Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 trips after cleaning, "
                 "10 priority stations, 17.8% peak daily imbalance.",
     "imdb": PROJECTS["imdb"]["label"], "food": PROJECTS["food"]["label"],
     "tracker": "Side project, 100% vibe coded: Apple Music Release Tracker, catching the releases Apple's own API "
