@@ -3,18 +3,19 @@
 
 Every card comes in four variants: desktop and mobile widths, each in light and dark.
 The README picks one with <picture> media queries, so phones get a narrow card drawn
-close to actual size instead of a shrunken desktop card. Both widths share one card
-template (see content_card), so the mobile card is the same design reflowed.
+close to actual size instead of a shrunken desktop card. Both widths are built from the
+same parts (see Card), so the mobile card is the same design reflowed.
 
-Colours and type follow kmehul.github.io's Stripe design (css/stripe.css): Stripe's palette,
-squircle pills and quote-block notes, with Hanken Grotesk embedded in each SVG (see below).
+Colours, type and drawings follow kmehul.github.io's Editorial design (css/editorial.css
+and tools/visuals.py there): warm paper, Newsreader with Libre Franklin, ruled tables, the
+24-hour ride dial, the engraved station map and table diagrams with crow's feet.
 
 Safari notes that shape this file:
 - Safari lays out SVG text at its on-screen size, so a heavily scaled-down card overflows.
-  Hence the mobile layouts, and wrapping measured with the real font at bold weight.
-- Safari rasterises gradient-filled text at low resolution, so it looks blurred. Gradient
-  text is drawn instead as one solid colour per letter (grad_text), which stays sharp.
-- dominant-baseline is not inherited by <tspan> in Safari, so it is set on each one.
+  Hence the mobile layouts, and wrapping measured with the fonts the cards embed.
+- Safari's engine outlines text letter by letter, so each outline cuts into the letter
+  before it. Map labels are drawn twice, first the outline and then the letters (outlined).
+- An SVG image that is not valid XML shows nothing at all, so svg() parses every card.
 
 Needs fontTools (pip install fonttools). Run from the repo root:
     python3 scripts/build_assets.py
@@ -25,8 +26,9 @@ import io
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from functools import lru_cache
-from html import escape, unescape
+from html import escape
 from pathlib import Path
 
 from fontTools import subset
@@ -35,283 +37,636 @@ from fontTools.varLib import instancer
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets"
-FONT_FILE = ROOT / "fonts" / "HankenGrotesk[wght].ttf"
 # Live numbers from the Apple Music tracker, refreshed hourly by .github/workflows/tracker-stats.yml
 # (scripts/refresh_tracker_stats.py): artists in its artists.txt, releases in its caught.json.
 TRACKER = json.loads((ROOT / "data" / "tracker.json").read_text())
-
-SANS = "'HG', 'Hanken Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
-MONO = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Roboto Mono', monospace"
-MONO_EM = 0.62  # monospace advance, with headroom (sans text is measured with the real font)
+# The CitiBike project's May 2026 results: rides by hour from its notebooks, and the 108 stations
+# from its Tableau workbook as [x, y, average daily flow, or null for the lower-volume ones]. The
+# shoreline is traced from Terrain Tiles on AWS (elevation data courtesy of the U.S. Geological Survey).
+BIKES = json.loads((ROOT / "data" / "citibike.json").read_text())
+assert sum(BIKES["member"] + BIKES["casual"]) == 94689, "ride counts must add up to the verified trips"
 
 DESKTOP_W, MOBILE_W = 840, 360
 MOBILE_QUERY = "(max-width: 600px)"
 
-# Colours: kmehul.github.io's Stripe palette (css/stripe.css, measured from stripe.com); dark
-# cards follow stripe.com's own dark sections. Every text colour passes WCAG AA on the surface
-# it sits on; "grad" is for gradient text (light stops all >= 4.6:1); "bars" is decorative only.
-# Chart pairs pass the dataviz validator: light #533afd/#eb6834 (the site's), dark #7389ff/#e8632f.
-RIBBON = ("#8b7bff", "#d36bff", "#ff5fae", "#ff8a3d", "#ffc233")  # the site's ribbon colours
+# The Editorial palette (css/editorial.css). Every text colour passes WCAG AA on its card.
 THEMES = {
-    "light": dict(card="#f6f9fc", stroke="none", text="#061b31", sub="#5b6b83", line="#e5edf5",
-                  blue="#533afd", chip="#ffffff", chip2="#f2f0ff", chip2_fg="#533afd", tint="#f2f0ff",
-                  term="#0d1738", term_stroke="none", grad=("#533afd", "#7a3cf0", "#a23be8"), bars=RIBBON,
-                  member="#533afd", casual="#eb6834"),
-    "dark": dict(card="#0d1738", stroke="#182659", text="#ffffff", sub="#839bc8", line="#24346f",
-                 blue="#7389ff", chip="#122054", chip2="#182659", chip2_fg="#ffffff", tint="#2c2484",
-                 term="#0a1330", term_stroke="#182659", grad=("#a9b8ff", "#d36bff", "#ff5fae"), bars=RIBBON,
-                 member="#7389ff", casual="#e8632f"),
+    "light": dict(bg="#faf6f0", panel="#f3ece2", text="#1d1b19", sub="#6b625a", line="#d9cfc4", rule="#1d1b19",
+                  accent="#0f5e66", claret="#8e2c3a", member="#00869f", casual="#d0602c", drain="#c8413c", surplus="#2a6fb8",
+                  grid="#e4dacd", water="#f1ebe1", wave="#6d92a3", land="#fdfaf5", shore="#57514a"),
+    "dark": dict(bg="#171411", panel="#211d18", text="#f0e8dc", sub="#a99e90", line="#3b342c", rule="#cdc2b3",
+                 accent="#74c0c3", claret="#e2929b", member="#1c9db4", casual="#d9713f", drain="#d95f57", surplus="#4a8fd0",
+                 grid="#342e27", water="#14130f", wave="#4e7382", land="#211d18", shore="#a3978a"),
 }
-# Badge and fact-box fills carry white text, so they stay dark enough for 4.5:1.
-VIBE_STOPS = ("#533afd", "#a23be8")
-BOX_STOPS = ("#533afd", "#7a3cf0")
 
 # Animations only ever move content *in*: every element's resting state is its final,
 # visible state, and `both` fill applies the hidden start state during the delay.
 # A renderer that skips CSS animation therefore shows the finished card, not a blank one.
-BASE_CSS = """
-text{font-family:%(sans)s}
-.m{font-family:%(mono)s}
+MOTION = """
 .a{animation:up .7s cubic-bezier(.2,.8,.2,1) both}
 .f{animation:fade .35s ease both}
-.gy{transform-box:fill-box;transform-origin:50%% 100%%;animation:gy .9s cubic-bezier(.2,.8,.2,1) both}
-.gx{transform-box:fill-box;transform-origin:0 50%%;animation:gx 1.1s cubic-bezier(.2,.8,.2,1) both}
-.d{animation:draw 1.4s ease both}
-.pulse{transform-box:fill-box;transform-origin:center;animation:pulse 1.8s ease-out infinite}
+.gx{transform-box:fill-box;transform-origin:0 50%;animation:gx 1.1s cubic-bezier(.2,.8,.2,1) both}
 @keyframes up{from{opacity:0;transform:translateY(10px)}}
 @keyframes fade{from{opacity:0}}
-@keyframes gy{from{transform:scaleY(0)}}
 @keyframes gx{from{transform:scaleX(0)}}
-@keyframes draw{from{stroke-dashoffset:var(--l)}}
-@keyframes pulse{from{transform:scale(1);opacity:.55}to{transform:scale(3.2);opacity:0}}
-@keyframes blink{0%%{opacity:1}50%%{opacity:0}}
-@keyframes cv{0%%,99%%{opacity:1}100%%{opacity:0}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
-""" % {"sans": SANS, "mono": MONO}
+"""
 
 
-# ---------------------------------------------------------------- font: measuring and embedding
-# Hanken Grotesk is the site's type (its stand-in for Stripe's licensed Söhne). Images on
-# GitHub can't load web fonts, so each SVG embeds a subset of fonts/HankenGrotesk[wght].ttf
-# (SIL OFL, fonts/OFL.txt) holding only the characters it uses; the same file measures text.
+# ---------------------------------------------------------------- fonts: measuring and embedding
+# Images on GitHub can't load web fonts, so each SVG embeds the letters it uses from the fonts in
+# fonts/ (SIL OFL, fonts/OFL.txt). Newsreader and Libre Franklin are variable fonts; a card embeds
+# only the static cuts it needs, one per weight and optical size, and text is measured with them.
+FACES = {"nr": ("Newsreader[opsz,wght].ttf", "normal", "Georgia,serif"),
+         "ni": ("Newsreader-Italic[opsz,wght].ttf", "italic", "Georgia,serif"),
+         "lf": ("LibreFranklin[wght].ttf", "normal", "Arial,sans-serif")}
+OPTICAL = (12, 18, 24, 34, 44, 72)  # Newsreader's optical sizes in use: table names, text, leads, titles (two widths), my name
+CUT = re.compile(r"\b(nr|ni|lf)(\d+)(?:-(\d+))?\b")
+
+
+def cut(face, size, weight=400):
+    """Class name of the font cut for a piece of text: ("nr", 44, 600) gives nr600-44."""
+    return f"{face}{weight}" + ("" if face == "lf" else f"-{min(OPTICAL, key=lambda o: abs(o - size))}")
+
+
 @lru_cache(maxsize=None)
-def _advances(weight):
-    font = instancer.instantiateVariableFont(TTFont(FONT_FILE), {"wght": weight})
-    cmap, hmtx, upm = font.getBestCmap(), font["hmtx"].metrics, font["head"].unitsPerEm
-    return {cp: hmtx[g][0] * 1000 / upm for cp, g in cmap.items()}
+def static_font(name):
+    """One weight and optical size of a variable font, as TrueType bytes."""
+    face, weight, optical = CUT.fullmatch(name).groups()
+    axes = {"wght": int(weight), **({"opsz": int(optical)} if optical else {})}
+    # keep the file's timestamp so rebuilds are byte-identical
+    font = instancer.instantiateVariableFont(TTFont(ROOT / "fonts" / FACES[face][0], recalcTimestamp=False), axes)
+    buf = io.BytesIO()
+    font.save(buf)
+    return buf.getvalue()
 
 
-def tw(s, size, weight=400):
+@lru_cache(maxsize=None)
+def _advances(name):
+    font = TTFont(io.BytesIO(static_font(name)))
+    hmtx, upm = font["hmtx"].metrics, font["head"].unitsPerEm
+    return {chr(cp): hmtx[g][0] / upm for cp, g in font.getBestCmap().items()}
+
+
+def width(s, size, face, weight=400, track=0.0):
     """Rendered width in px. Kerning is ignored, which only ever overestimates."""
-    adv = _advances(weight)
-    return sum(adv.get(ord(c), adv.get(32, 250)) for c in s) * size / 1000
+    advances = _advances(cut(face, size, weight))
+    return sum(advances[c] for c in s) * size + track * len(s)
 
 
 @lru_cache(maxsize=None)
-def _font_face(chars):
+def _font_face(name, chars):
+    face, weight, _ = CUT.fullmatch(name).groups()
+    _, style, fallback = FACES[face]
     opts = subset.Options()
     opts.flavor = "woff"
-    opts.layout_features = ["kern", "liga", "calt", "tnum", "lnum"]
-    font = TTFont(FONT_FILE, recalcTimestamp=False)  # keep the file's timestamp so rebuilds are byte-identical
+    opts.layout_features = ["kern", "liga", "calt", "ccmp", "locl", "mark"]
+    font = TTFont(io.BytesIO(static_font(name)), recalcTimestamp=False)
     sub = subset.Subsetter(opts)
     sub.populate(text=chars)
     sub.subset(font)
+    font.flavor = "woff"
     buf = io.BytesIO()
     font.save(buf)
-    return (f'@font-face{{font-family:"HG";src:url(data:font/woff;base64,{base64.b64encode(buf.getvalue()).decode()}) '
-            f'format("woff");font-weight:100 900}}')
+    look = f"font-weight:{weight};font-style:{style}"
+    return (f'@font-face{{font-family:"{name}";{look};src:url(data:font/woff;base64,{base64.b64encode(buf.getvalue()).decode()}) '
+            f'format("woff")}}.{name}{{font-family:"{name}",{fallback};{look}}}')
 
 
-# ---------------------------------------------------------------- primitives
-def svg(w, h, body, label, defs=""):
-    chars = "".join(sorted(set(unescape("".join(re.findall(r">([^<>]+)<", body))) + " ")))
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h:.0f}" viewBox="0 0 {w} {h:.0f}" '
-            f'role="img" aria-label="{escape(label)}"><title>{escape(label)}</title>'
-            f'<defs><style>{_font_face(chars)}{BASE_CSS}</style>{defs}</defs>{body}</svg>\n')
-
-
-def grad_def(gid, x1, x2, stops):
-    n = len(stops) - 1
-    return (f'<linearGradient id="{gid}" gradientUnits="userSpaceOnUse" x1="{x1}" y1="0" x2="{x2}" y2="0">'
-            + "".join(f'<stop offset="{i / n:.2f}" stop-color="{c}"/>' for i, c in enumerate(stops))
-            + '</linearGradient>')
-
-
-def diag_grad(gid, stops):
-    return (f'<linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="{stops[0]}"/>'
-            f'<stop offset="1" stop-color="{stops[1]}"/></linearGradient>')
-
-
-def grad_color(p, stops):
-    """Colour at position p (0..1) along a three-stop gradient."""
-    p = min(max(p, 0.0), 1.0)
-    a, b, f = (stops[0], stops[1], p * 2) if p <= 0.5 else (stops[1], stops[2], (p - 0.5) * 2)
-    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
-    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#" + "".join(f"{round(x + (y - x) * f):02x}" for x, y in zip(ca, cb))
-
-
-def card(t, w, h):
-    sw = "" if t["stroke"] == "none" else f' stroke="{t["stroke"]}"'
-    return f'<rect x=".5" y=".5" width="{w-1}" height="{h-1:.0f}" rx="20" fill="{t["card"]}"{sw}/>'
-
-
-def est(s, size, mono=False):
-    """Width for wrapping: real Hanken Grotesk advances at bold weight, the widest used."""
-    return len(s) * size * MONO_EM if mono else tw(s, size, 700) * 1.02
-
-
-def wrap(s, size, maxw, mono=False):
+def wrap(s, size, maxw, face, weight=400):
     words = list(filter(None, s.split(" ")))  # not split(): that also breaks at no-break spaces
     # A one-letter word ("I", "a") never ends a line: it travels with the word after it.
     i = 0
     while i < len(words) - 1:
         if len(words[i]) == 1 and words[i].isalpha():
-            words[i:i + 2] = [words[i] + " " + words[i + 1]]
+            words[i:i + 2] = [words[i] + " " + words[i + 1]]
         i += 1
     lines, cur = [], ""
     for word in words:
         trial = f"{cur} {word}".strip()
-        if cur and est(trial, size, mono) > maxw:
+        if cur and width(trial, size, face, weight) * 1.01 > maxw:
             lines.append(cur)
             cur = word
         else:
             cur = trial
-    lines = lines + [cur] if cur else lines
+    lines.append(cur)
     # No single-word last line: pull the previous line's last word down when it fits.
     if len(lines) > 1 and " " not in lines[-1] and lines[-2].count(" ") >= 2:
         head, moved = lines[-2].rsplit(" ", 1)
-        if est(f"{moved} {lines[-1]}", size, mono) <= maxw:
-            lines[-2], lines[-1] = head, f"{moved} {lines[-1]}"
+        if width(f"{moved} {lines[-1]}", size, face, weight) <= maxw:
+            lines[-2:] = [head, f"{moved} {lines[-1]}"]
     return lines
+
+
+# ---------------------------------------------------------------- primitives
+def svg(w, h, body, label, defs=""):
+    doc = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h:.0f}" viewBox="0 0 {w} {h:.0f}" role="img" '
+           f'aria-label="{escape(label)}"><title>{escape(label)}</title><defs><style>@fonts@{MOTION}</style>{defs}</defs>{body}</svg>\n')
+    letters = {}
+    for el in ET.fromstring(doc).iter():
+        for name in CUT.finditer(el.get("class", "")):
+            letters.setdefault(name.group(), set()).update(el.text or "")
+    return doc.replace("@fonts@", "".join(_font_face(k, "".join(sorted(v))) for k, v in sorted(letters.items())))
+
+
+def num(v):
+    return f"{v:.1f}".rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
 
 
 def anim(cls, delay):
     return f' class="{cls}" style="animation-delay:{delay:.2f}s"'
 
 
-def txt(x, y, s, size, fill, weight=400, delay=0.0, anchor="start", extra="", cls="a"):
-    return (f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" font-weight="{weight}" fill="{fill}" '
-            f'text-anchor="{anchor}"{anim(cls, delay)}{extra}>{escape(s)}</text>')
+def txt(x, y, s, size, fill, face, weight=400, delay=None, cls="a", anchor="", track=0.0, extra=""):
+    """One line of text. Without a delay it moves with the group it sits in."""
+    name = cut(face, size, weight)
+    attrs = f' class="{name}"' if delay is None else anim(f"{name} {cls}", delay)
+    return (f'<text x="{num(x)}" y="{num(y)}" font-size="{num(size)}" fill="{fill}"' + (f' text-anchor="{anchor}"' if anchor else "")
+            + (f' letter-spacing="{track:.2f}"' if track else "") + f"{attrs}{extra}>{escape(s)}</text>")
 
 
-def grad_text(x, y, s, size, weight, p0, p1, delay, stops, extra=""):
-    """Gradient-looking text that stays sharp in Safari: one solid colour per letter."""
-    groups = []
-    for ch in s:
-        if ch == " " and groups:
-            groups[-1] += ch
-        else:
-            groups.append(ch)
-    n = max(len(groups) - 1, 1)
-    spans = "".join(f'<tspan fill="{grad_color(p0 + (p1 - p0) * i / n, stops)}">{escape(g)}</tspan>'
-                    for i, g in enumerate(groups))
-    return (f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" font-weight="{weight}" xml:space="preserve"'
-            f'{anim("a", delay)}{extra}>{spans}</text>')
+def outlined(x, y, s, size, fill, halo, outline, face, weight, **kw):
+    """Text over a drawing, as two copies: the outline, then the letters."""
+    return (txt(x, y, s, size, halo, face, weight, extra=f' stroke="{halo}" stroke-width="{outline}" stroke-linejoin="round"', **kw)
+            + txt(x, y, s, size, fill, face, weight, **kw))
 
 
-def para(x, y, s, size, fill, maxw, lh, delay, weight=400, extra=""):
+def para(x, y, s, size, fill, face, maxw, lh, weight=400, delay=0.2, track=0.0):
     """Wrapped paragraph. Returns (svg, baseline of the last line)."""
-    out = []
-    for i, line in enumerate(wrap(s, size, maxw)):
-        out.append(txt(x, y + i * lh, line, size, fill, weight, delay + i * 0.04, extra=extra))
-    return "".join(out), y + (len(out) - 1) * lh
+    lines = wrap(s, size, maxw, face, weight)
+    return ("".join(txt(x, y + i * lh, line, size, fill, face, weight, delay + i * 0.04, track=track) for i, line in enumerate(lines)),
+            y + (len(lines) - 1) * lh)
 
 
-def eyebrow(t, x, y, s, delay=0.0, anchor="start"):
-    return txt(x, y, s.upper(), 12, t["blue"], 600, delay, anchor, ' letter-spacing="1.4"')
+def rect(x, y, w, h, fill="none", stroke="", extra=""):
+    return (f'<rect x="{num(x)}" y="{num(y)}" width="{num(w)}" height="{num(h)}" fill="{fill}"'
+            + (f' stroke="{stroke}"' if stroke else "") + f"{extra}/>")
 
 
-def title(t, x, y, s, size, maxw, delay):
-    return para(x, y, s, size, t["text"], maxw, size * 1.18, delay, 700, f' letter-spacing="{-size/60:.2f}"')
+def line(x1, y1, x2, y2, stroke, w=1.0, extra=""):
+    return f'<line x1="{num(x1)}" y1="{num(y1)}" x2="{num(x2)}" y2="{num(y2)}" stroke="{stroke}" stroke-width="{num(w)}"{extra}/>'
 
 
-def chips(t, x, y, names, delay, maxw, size=13):
-    """Flowing pill chips that wrap onto new rows. Returns (svg, bottom edge)."""
-    out, cx, cy, h = [], x, y, size + 15
-    for i, n in enumerate(names):
-        w = est(n, size) + 22
-        if cx > x and cx + w > x + maxw:
-            cx, cy = x, cy + h + 8
-        out.append(f'<g{anim("a", delay + i*0.05)}><rect x="{cx:.1f}" y="{cy}" width="{w:.0f}" height="{h}" '
-                   f'rx="6" fill="{t["chip"]}"/><text x="{cx + w/2:.1f}" y="{cy + h/2}" font-size="{size}" '
-                   f'font-weight="500" fill="{t["text"]}" text-anchor="middle" dominant-baseline="central">{escape(n)}</text></g>')
-        cx += w + 8
-    return "".join(out), cy + h
+def group(cls, delay, body):
+    return f"<g{anim(cls, delay)}>{body}</g>"
 
 
-def band(i, n):
-    """Slice of the gradient for the i-th of n side-by-side stats."""
-    return i / n, (i + 1) / n
+# ---------------------------------------------------------------- drawings, as on the site
+def ride_dial(t, x, y, w, mobile):
+    """A month of rides on a 24-hour dial. Wedge area, not radius, is proportional to rides. Returns (svg, height)."""
+    member, casual = BIKES["member"], BIKES["casual"]
+    top = max(m + c for m, c in zip(member, casual))
+    hours, rings = (15, 13) if mobile else (12.5, 10.5)
+
+    def radius(rides):
+        return 196 * math.sqrt(rides / top)
+
+    def at(r, deg):
+        a = math.radians(deg - 90)
+        return f"{r * math.cos(a):.1f} {r * math.sin(a):.1f}"
+    b = [f'<circle r="{radius(v):.1f}" fill="none" stroke="{t["grid"]}"/>' for v in (2000, 4000, 6000, 8000)]
+    for h, (m, c) in enumerate(zip(member, casual)):
+        a0, a1, r1, r2 = h * 15 + 0.9, h * 15 + 14.1, radius(m), radius(m + c)
+        b.append(f'<path fill="{t["member"]}" d="M0 0L{at(r1, a0)}A{r1:.1f} {r1:.1f} 0 0 1 {at(r1, a1)}Z"/>'
+                 f'<path fill="{t["casual"]}" d="M{at(r1 + 1.2, a0)}L{at(r2, a0)}A{r2:.1f} {r2:.1f} 0 0 1 {at(r2, a1)}'
+                 f'L{at(r1 + 1.2, a1)}A{r1 + 1.2:.1f} {r1 + 1.2:.1f} 0 0 0 {at(r1 + 1.2, a0)}Z"/>')
+    b += [outlined(4, -radius(v) - 3, f"{v:,}", rings, t["sub"], t["bg"], 4, "lf", 400) for v in (4000, 8000)]
+    for h in range(0, 24, 3):
+        a = math.radians(h * 15 - 90)
+        hx, hy = 216 * math.cos(a), 216 * math.sin(a)
+        b.append(txt(hx, hy + 4.5, f"{h % 12 or 12}{'am' if h < 12 else 'pm'}", hours, t["text"], "lf", 600,
+                     anchor="middle" if abs(hx) < 20 else "start" if hx > 0 else "end"))
+    h = w * 464 / 524
+    return f'<svg x="{num(float(x))}" y="{num(float(y))}" width="{w}" height="{h:.1f}" viewBox="-262 -232 524 464">{"".join(b)}</svg>', h
 
 
-def draw_attrs(length, delay, dur=1.4):
-    return (f'stroke-dasharray="{length:.0f}" style="--l:{length:.0f};animation-delay:{delay:.2f}s;'
-            f'animation-duration:{dur}s" class="d"')
+MAP_KEEP = (330, 46, 1268, 1044)  # left, top, right and bottom that every crop keeps: all stations and names
+MAP_NAMES = [("Oakland Ave", "end", 833, 285), ("McGinley Square", "end", 629, 503),
+             ("River St & Newark St", "middle", 1104, 428), ("City Hall", "middle", 943, 722)]
+
+
+def station_map(t, x, y, w, h):
+    """All 108 stations: red drains, blue gains, size is how many bikes a day, open circles are lower volume."""
+    left, top, right, bottom = MAP_KEEP
+    vw = max(right - left, (bottom - top) * w / h)
+    vh = vw * h / w
+    if vh > BIKES["height"] - 6:
+        vh = BIKES["height"] - 6
+        vw = vh * w / h
+    x0 = left + (right - left - vw) / 2
+    y0 = min(max(3, top + (bottom - top - vh) / 2), BIKES["height"] - 3 - vh)
+    b = [rect(0, -80, BIKES["width"], 1240, t["water"])]
+    b += [f'<path d="{d}" fill="none" stroke="{t["wave"]}" stroke-width="2" opacity="{o}"/>'
+          for d, o in zip(BIKES["waterlines"], (0.6, 0.46, 0.34, 0.24, 0.16))]
+    b.append(f'<path d="{BIKES["land"]}" fill="{t["land"]}" stroke="{t["shore"]}" stroke-width="3"/>')
+    b += [f'<circle cx="{sx}" cy="{sy}" r="7" fill="none" stroke="{t["sub"]}" stroke-width="2.6"/>'
+          for sx, sy, flow in BIKES["stations"] if flow is None]
+    ranked = sorted((s for s in BIKES["stations"] if s[2] is not None), key=lambda s: -abs(s[2]))
+    b += [f'<circle cx="{sx}" cy="{sy}" r="{max(8.5, 13.4 * math.sqrt(abs(flow))):.1f}" fill="{t["drain" if flow > 0 else "surplus"]}" '
+          f'fill-opacity=".86" stroke="{t["land"]}" stroke-width="3.4"{anim("f", 0.5 + min(i, 24) * 0.03)}/>'
+          for i, (sx, sy, flow) in enumerate(ranked)]
+    b += [outlined(nx, ny, name, 30, t["text"], t["land"], 9, "lf", 700, delay=1.1, cls="f", anchor=a) for name, a, nx, ny in MAP_NAMES]
+    return (f'<svg x="{num(float(x))}" y="{num(float(y))}" width="{num(float(w))}" height="{num(float(h))}" '
+            f'viewBox="{x0:.0f} {y0:.0f} {vw:.0f} {vh:.0f}">{"".join(b)}</svg>{rect(x + 0.5, y + 0.5, w - 1, h - 1, "none", t["rule"])}')
+
+
+# Tables, keys and joins as in each project's E/R Studio model. Phones get narrower boxes drawn
+# close to full size instead of a shrunken copy. Boxes are (kind, x, y, width, columns); joins go
+# from the one side to the many side.
+IMDB_GRID = [("Profession", "dimension", 0, 0), ("Genre", "dimension", 1, 0), ("Region", "dimension", 2, 0),
+             ("PersonProfession", "bridge", 0, 1), ("MovieGenre", "bridge", 1, 1), ("MovieRegion", "bridge", 2, 1),
+             ("Person", "dimension", 0, 2), ("Movies", "dimension", 1, 2), ("Ratings", "fact", 2, 2),
+             ("TitlePrincipal", "bridge", 0, 3), ("MovieRevenue", "fact", 1, 3), ("Date", "dimension", 2, 3)]
+IMDB_JOINS = [("Profession", "PersonProfession"), ("Person", "PersonProfession"), ("Person", "TitlePrincipal"),
+              ("Movies", "TitlePrincipal"), ("Genre", "MovieGenre"), ("Movies", "MovieGenre"), ("Region", "MovieRegion"),
+              ("Movies", "MovieRegion"), ("Movies", "Ratings"), ("Movies", "MovieRevenue"), ("Date", "MovieRevenue")]
+FOOD_COLUMNS = {"Business": ["Business_SK", "Name", "City", "ZipCode"], "Date": ["Date_SK", "Date", "Month", "Quarter"],
+                "InspectionViolation": ["Business_SK", "Date_SK", "Violation_SK", "Inspection_SK"],
+                "Inspection": ["Inspection_SK", "InspectionType", "TotalScore", "InspectionResult"],
+                "Violation": ["Violation_SK", "ViolationCodes", "ViolationCategory", "ViolationScore"]}
+FOOD_JOINS = [(name, "InspectionViolation") for name in ("Business", "Date", "Inspection", "Violation")]
+
+
+def _imdb_boxes(w, h, bw, bh=46):
+    gx, gy = (w - 16 - 3 * bw) / 2, (h - 20 - 4 * bh) / 3
+    return {name: (kind, 8 + c * (bw + gx), 10 + r * (bh + gy), bw, bh, []) for name, kind, c, r in IMDB_GRID}
+
+
+def _food_boxes(places):
+    return {name: (kind, x, y, w, 46 + 15.5 * 4, FOOD_COLUMNS[name]) for name, (kind, x, y, w) in places.items()}
+
+
+MODELS = {  # (size, boxes) at desktop and mobile widths, then the joins
+    "imdb": ((420, 292, _imdb_boxes(420, 292, 120)), (336, 286, _imdb_boxes(336, 286, 100)), IMDB_JOINS),
+    "food": ((420, 292, _food_boxes({"Business": ("dimension", 6, 8, 114), "Date": ("dimension", 6, 176, 114),
+                                     "InspectionViolation": ("fact", 141, 92, 138), "Inspection": ("fact", 300, 8, 114),
+                                     "Violation": ("dimension", 300, 176, 114)})),
+             (336, 286, _food_boxes({"Business": ("dimension", 4, 8, 92), "Date": ("dimension", 4, 172, 92),
+                                     "InspectionViolation": ("fact", 113, 90, 110), "Inspection": ("fact", 240, 8, 92),
+                                     "Violation": ("dimension", 240, 172, 92)})), FOOD_JOINS)}
+
+
+def _join(key, one, many, a, b):
+    """Path of a join from box a (one) to box b (many), ending in a crow's foot."""
+    (_, ax, ay, aw, ah, _), (_, bx, by, bw, bh, _) = a, b
+    if abs((ax + aw / 2) - (bx + bw / 2)) < 2:  # stacked in one column
+        x, s = ax + aw / 2, 1 if by > ay else -1
+        y1, y2 = (ay + ah, by) if s > 0 else (ay, by + bh)
+        return f"M{x:.0f} {y1:.0f}V{y2:.0f}M{x - 5:.0f} {y2:.0f}L{x:.0f} {y2 - 8 * s:.0f}L{x + 5:.0f} {y2:.0f}"
+    s = 1 if bx > ax else -1
+    x1, x2 = (ax + aw, bx) if s > 0 else (ax, bx + bw)
+    y1, y2 = ay + ah / 2, by + bh / 2
+    if key == "food":
+        y2 += -30 if ay < by else 30
+    elif one == "Movies" and many in ("TitlePrincipal", "MovieRegion"):
+        y1 += 10 if many == "TitlePrincipal" else -10
+    mid = f"H{(x1 + x2) / 2:.0f}V{y2:.0f}" if abs(y1 - y2) > 1 else ""
+    return f"M{x1:.0f} {y1:.0f}{mid}H{x2:.0f}M{x2:.0f} {y2 - 5:.0f}L{x2 - 8 * s:.0f} {y2:.0f}L{x2:.0f} {y2 + 5:.0f}"
+
+
+def table_diagram(t, key, x, y, w, mobile):
+    """A project's data model: a box per table, crow's feet at the many side of each join. Returns (svg, height)."""
+    W, H, boxes = MODELS[key][mobile]
+    joins, k = MODELS[key][2], w / W
+    name_size, kind_size, col_size, tight = (10.7, 10.2, 8.8, -0.01) if mobile else (13, 11, 9.4, 0)
+    b = [f'<path d="{"".join(_join(key, one, many, boxes[one], boxes[many]) for one, many in joins)}" fill="none" stroke="{t["sub"]}"/>']
+    for name, (kind, bx, by, bw, bh, columns) in boxes.items():
+        fact = kind == "fact"
+        edge, ink, soft = (t["accent"], t["bg"], t["bg"]) if fact else (t["text"], t["text"], t["sub"])
+        dim = ' opacity=".86"' if fact else ""
+        dash = ' stroke-dasharray="2 2.4"' if kind == "bridge" else ""
+        cx = bx + bw / 2
+        b.append(rect(bx + 0.5, by + 0.5, bw - 1, bh - 1, t["accent"] if fact else "none", edge, dash)
+                 + line(bx, by + 1, bx + bw, by + 1, edge, 1 if kind == "bridge" else 3, dash)
+                 + txt(cx, by + 16, kind, kind_size, soft, "ni", anchor="middle", extra=dim)
+                 + txt(cx, by + 33, name, name_size, ink, "nr", 600, anchor="middle", track=tight * name_size))
+        if columns:
+            b.append(line(bx + 10, by + 41.5, bx + bw - 10, by + 41.5, t["bg"] if fact else t["line"], extra=' opacity=".4"' if fact else ""))
+        for i, col in enumerate(columns):
+            is_key = col.endswith("_SK")
+            b.append(txt(cx, by + 54.5 + i * 13.6, col, col_size, ink if is_key else soft, "lf", 600 if is_key else 400,
+                         anchor="middle", track=tight * col_size, extra="" if is_key else dim))
+    return f'<g transform="translate({num(float(x))} {num(float(y))}) scale({k:.4f})">{"".join(b)}</g>', H * k
+
+
+# ---------------------------------------------------------------- the card
+class Card:
+    """One card: its colours and width, and the parts the cards are built from.
+
+    Every part takes a left edge, a top edge and a width, and returns (svg, bottom edge).
+    Desktop cards put a drawing beside the text; mobile cards are one column.
+    """
+    VISUAL_W, GUTTER = 372, 38
+
+    def __init__(self, theme, mobile):
+        self.t, self.mobile = THEMES[theme], mobile
+        self.W, self.P = (MOBILE_W, 24) if mobile else (DESKTOP_W, 48)
+        self.inner = self.W - 2 * self.P
+
+    def finish(self, body, h, label, defs=""):
+        """The sheet itself: a double rule on top, a single one at the foot."""
+        t, w = self.t, self.W
+        sheet = rect(0, 0, w, h, t["bg"]) + rect(0, 0, w, 2.5, t["rule"]) + rect(0, 5, w, 1, t["rule"]) + rect(0, h - 1, w, 1, t["rule"])
+        return svg(w, h, sheet + body, label, defs)
+
+    # ---- lettering
+    def rule(self, x, y, w, c="rule"):
+        return rect(x, y, w, 1, self.t[c])
+
+    def kicker(self, x, y, s, c="claret", size=12, delay=0.05):
+        return txt(x, y, s.upper(), size, self.t[c], "lf", 700, delay, "f", track=0.12 * size)
+
+    def sans(self, x, y, s, size=13, c="sub", weight=400, anchor="", delay=0.2, track=0.0, cls="f"):
+        return txt(x, y, s, size, self.t[c], "lf", weight, delay, cls, anchor, track)
+
+    def italic(self, x, y, s, size, c="text", delay=0.2, cls="a", anchor="", weight=400):
+        return txt(x, y, s, size, self.t[c], "ni", weight, delay, cls, anchor)
+
+    def title(self, y, s):
+        size = 34 if self.mobile else 44
+        return para(self.P, y, s, size, self.t["text"], "nr", self.inner, size * 1.05, 600, 0.1, -0.02 * size)
+
+    def label_row(self, left, right="", badge=""):
+        """Category on the left, date or badge on the right. Returns (svg, baseline of the title)."""
+        y, end = 42 if self.mobile else 50, self.W - self.P
+        b = self.kicker(self.P, y, left)
+        if badge:
+            w = width(badge, 11, "lf", 700, 1.1) + 18
+            b += group("f", 0.1, rect(end - w + 0.75, y - 16.25, w - 1.5, 22.5, "none", self.t["claret"], ' stroke-width="1.5"')
+                       + txt(end - w / 2 + 0.5, y - 0.8, badge, 11, self.t["claret"], "lf", 700, anchor="middle", track=1.1))
+        elif right:
+            b += self.sans(end, y, right, 13, "sub", 600, "end", 0.05)
+        return b, y + (44 if self.mobile else 56)
+
+    # ---- parts
+    def stats_row(self, x, y, w, stats):
+        """Three numbers side by side, between two rules."""
+        size, small, pad = (24, 12, 11) if self.mobile else (40, 13.5, 22)
+        cw, b = w / 3, []
+        labels = [wrap(s, small, cw - (pad + 5 if self.mobile else 2 * pad - 12), "lf") for _, s in stats]
+        h = 20 + size * 0.74 + 12 + max(map(len, labels)) * (small + 4.5) + 14
+        b.append(self.rule(x, y, w) + self.rule(x, y + h, w))
+        for i, ((figure, _), lines) in enumerate(zip(stats, labels)):
+            cx, d, base = x + i * cw, 0.3 + i * 0.07, y + 20 + size * 0.74
+            if i:
+                b.append(rect(cx, y + 14, 1, h - 28, self.t["line"]))
+                cx += pad
+            b.append(self.sans(cx, base, figure, size, "text", 600, "", d, -0.03 * size, "a"))
+            b += [self.sans(cx, base + 12 + small * 0.8 + j * (small + 4.5), s, small, delay=d) for j, s in enumerate(lines)]
+        return "".join(b), y + h + 1
+
+    def stats_list(self, x, y, w, stats):
+        """Numbers as a ruled list, for the text column beside a drawing."""
+        row, b = 46, [self.rule(x, y, w)]
+        for i, (figure, label) in enumerate(stats):
+            yy, d = y + i * row, 0.3 + i * 0.07
+            if i:
+                b.append(self.rule(x, yy, w, "line"))
+            b.append(self.italic(x, yy + 30, label, 17.5, delay=d) + self.sans(x + w, yy + 32, figure, 26, "text", 600, "end", d, -0.8, "a"))
+        y += row * len(stats)
+        return "".join(b) + self.rule(x, y, w), y + 1
+
+    def note(self, x, y, w, s):
+        lines = wrap(s, 18.5, w - 22, "ni")
+        h = 27 * len(lines)
+        return group("a", 0.5, rect(x, y, 3, h, self.t["accent"])
+                     + "".join(txt(x + 20, y + 19.5 + i * 27, s, 18.5, self.t["text"], "ni") for i, s in enumerate(lines))), y + h
+
+    def tags(self, x, y, w, names):
+        """Underlined words that wrap onto new rows."""
+        b, cx, size = [], x, 13
+        for i, s in enumerate(names):
+            tw = width(s, size, "lf", 600)
+            if cx > x and cx + tw > x + w:
+                cx, y = x, y + 32
+            b.append(group("a", 0.55 + i * 0.04, txt(cx, y + 13, s, size, self.t["text"], "lf", 600) + rect(cx, y + 19, tw, 2, self.t["accent"])))
+            cx += tw + 20
+        return "".join(b), y + 21
+
+    def chart_head(self, x, y, w, s, delay=0.3):
+        """Head of a chart: a rule, a claret tab and a bold title."""
+        return self.rule(x, y, w) + rect(x, y, 44, 6, self.t["claret"]) + self.sans(x, y + 32, s, 16.5, "text", 700, "", delay, -0.15)
+
+    # ---- drawings with their headings; min_h lets a drawing match the text beside it
+    def bike_map(self, x, y, w, min_h):
+        t, b = self.t, [self.chart_head(x, y, w, "Net bike flow per day")]
+        lx, ly = x, y + 55
+        for label, c in (("Draining (more departures)", "drain"), ("Surplus (more arrivals)", "surplus"), ("Lower volume", "")):
+            lw = width(label, 12.5, "lf") + 16
+            if lx > x and (lx + lw > x + w or not self.mobile):  # one per line on desktop, so the map keeps its shape
+                lx, ly = x, ly + 19
+            dot = f'r="4.5" fill="{t[c]}"' if c else f'r="3.4" fill="none" stroke="{t["sub"]}" stroke-width="1.3"'
+            b.append(f'<circle cx="{num(lx + 4.5)}" cy="{num(ly - 4.3)}" {dot}/>' + self.sans(lx + 15, ly, label, 12.5))
+            lx += lw + 14
+        top = ly + 14
+        h = max(min_h - (top - y), w * 1.02)
+        return "".join(b) + group("f", 0.35, station_map(t, x, top, w, h)), top + h
+
+    def ride_length(self, x, y, w):
+        """Average ride length, from the project's Findings: members 8 min, casual 15 min."""
+        t = self.t
+        b = [self.chart_head(x, y, w, "Average ride length", 0.4),
+             self.italic(x, y + 55, "Members commute; casual riders linger.", 16.5, "sub", 0.42)]
+        x0, full, y0, row = x + 64, w - 120, y + 74, 30
+        b += [rect(x0 + full * k / 3, y0, 1, row * 2 + 2, t["grid" if k else "rule"]) for k in range(4)]
+        for i, (who, mins, c) in enumerate((("Member", 8, "member"), ("Casual", 15, "casual"))):
+            yy, bar = y0 + 2 + i * row, full * mins / 15
+            b.append(self.sans(x, yy + 18.5, who, 13.5, "text", 600, delay=0.45)
+                     + rect(x0, yy + 4, bar, 20, t[c], extra=anim("gx", 0.5 + i * 0.15))
+                     + self.sans(x0 + bar + 8, yy + 19, f"{mins} min", 13.5, "text", 700, delay=1.1 + i * 0.15))
+        yb = y0 + 2 * row + 14
+        b.append(self.rule(x, yb, w, "line") + self.italic(x, yb + 28, "Busiest station", 17.5, delay=0.6)
+                 + self.sans(x + w, yb + 28, "Grove St PATH", 15, "text", 700, "end", 0.6))
+        return "".join(b), yb + 40
+
+    def tables(self, key, x, y, w, min_h):
+        pad = 0 if self.mobile else 6
+        _, dh = table_diagram(self.t, key, 0, 0, w - 2 * pad, self.mobile)
+        h = max(min_h, dh + 14)
+        drawing, _ = table_diagram(self.t, key, x + pad, y + (h - dh) / 2, w - 2 * pad, self.mobile)
+        return group("f", 0.3, rect(x, y, w, h, self.t["panel"]) + self.rule(x, y, w) + self.rule(x, y + h - 1, w) + drawing), y + h
+
+    def clock(self, cx, cy, r, hhmm, delay):
+        """A clock face at the given time; the face is dark at night."""
+        t, h, m = self.t, int(hhmm[:2]), int(hhmm[3:])
+        face, ink = (t["text"], t["bg"]) if h < 5 else (t["bg"], t["text"])
+
+        def ray(deg, r0, r1, w, cap=""):
+            s, c = math.sin(math.radians(deg)), math.cos(math.radians(deg))
+            return line(cx + r0 * s, cy - r0 * c, cx + r1 * s, cy - r1 * c, ink, w, cap)
+        ticks = "".join(ray(k * 30, r - 3.5, r - (6.5 if k % 3 else 9), 1 if k % 3 else 1.6) for k in range(12))
+        cap = ' stroke-linecap="round"'
+        return group("f", delay, f'<circle cx="{num(cx)}" cy="{num(cy)}" r="{r}" fill="{face}" stroke="{t["text"]}" stroke-width="1.6"/>{ticks}'
+                     + ray((h % 12) * 30 + m / 2, 0, r * 0.48, 2.8, cap) + ray(m * 6, 0, r * 0.7, 1.7, cap)
+                     + f'<circle cx="{num(cx)}" cy="{num(cy)}" r="2.6" fill="{t["claret"]}"/>')
+
+    def email_alert(self, x, y, w, min_h):
+        """The email a release triggers, as an airmail envelope, above the four daily check times."""
+        t, h = self.t, 116
+        sx, sy, sw, sh = x + w - 78, y + 20, 54, 64  # the stamp
+        holes = [(sx + 4.5 + i * 9, yy) for i in range(6) for yy in (sy, sy + sh)] + [(xx, sy + 5 + i * 9) for i in range(7) for xx in (sx, sx + sw)]
+        stamp = (rect(sx, sy, sw, sh, t["claret"]) + "".join(f'<circle cx="{num(hx)}" cy="{num(hy)}" r="2.6" fill="{t["bg"]}"/>' for hx, hy in holes)
+                 + rect(sx + 7.5, sy + 7.5, sw - 15, sh - 15, "none", t["bg"], ' opacity=".55"')
+                 + f'<g transform="translate({num(sx + 9)} {num(sy + 13)})"><path d="M14 25V11l10-2.6v14" fill="none" stroke="{t["bg"]}" stroke-width="2"/>'
+                 f'<ellipse cx="11.4" cy="25" rx="3" ry="2.5" fill="{t["bg"]}"/><ellipse cx="21.4" cy="22.6" rx="3" ry="2.5" fill="{t["bg"]}"/></g>')
+        postmark = "" if self.mobile else "".join(
+            f'<path d="M{num(sx - 46)} {num(sy + 16 + i * 8)}q5 -5 10 0t10 0t10 0t10 0t10 0t10 0" fill="none" stroke="{t["sub"]}" stroke-width="1.3" opacity=".65"/>'
+            for i in range(4))
+        b = [group("a", 0.3, rect(x, y, w, h, t["panel"]) + rect(x, y, w, h, "url(#airmail)") + rect(x + 6, y + 6, w - 12, h - 12, t["bg"])
+                   + rect(x + 0.5, y + 0.5, w - 1, h - 1, "none", t["line"])
+                   + txt(x + 24, y + 34, "Gmail · now", 12, t["sub"], "lf", 600)
+                   + txt(x + 24, y + 66, "New release", 26, t["text"], "nr", 600, track=-0.3)
+                   + txt(x + 24, y + 91, "Out now on Apple Music", 17.5, t["sub"], "ni") + stamp + postmark)]
+        top = y + h + 24
+        h = max(min_h - h - 24, 146)
+        b.append(self.chart_head(x, top, w, "Checks daily, IST", 0.45))
+        r = 28 if self.mobile else 31
+        cy = top + 46 + (h - 46 - 2 * r - 24) / 2 + r
+        for i, hhmm in enumerate(CHECK_TIMES):
+            cx = x + w * (i + 0.5) / 4
+            b.append(self.clock(cx, cy, r, hhmm, 0.55 + i * 0.12) + self.sans(cx, cy + r + 21, hhmm, 14, "text", 600, "middle", 0.6 + i * 0.12))
+        return "".join(b), top + h
+
+
+def airmail(t):
+    """The striped border of the envelope."""
+    return (f'<pattern id="airmail" width="28" height="28" patternUnits="userSpaceOnUse" patternTransform="skewX(-45)">'
+            f'{rect(0, 0, 7, 28, t["claret"])}{rect(14, 0, 7, 28, t["accent"])}</pattern>')
+
+
+# ---------------------------------------------------------------- project and job cards
+CHECK_TIMES = ["00:17", "06:23", "12:11", "18:07"]  # the tracker's cron, in IST
+CONTENT = {
+    "experience": dict(
+        kicker="Experience", date="Oct 2024 – May 2025", title="Data Analyst",
+        subtitle="Rebecca Everlene Trust Company (Nonprofit)\u00a0· Chicago, USA (Remote)",
+        body=("Built structured Google Sheets profiles for ~2,000 grant-making foundations tracked as prospective "
+              "funders, extracting data from IRS 990 filings and foundation websites. Ran a missing-data gap "
+              "analysis across the full foundation dataset."),
+        stats=[("~8,000", "records audited"), ("~6,300", "foundations segmented"), ("~80%", "of assigned packages ready early")],
+        tags=["Data extraction", "Data quality", "Gap analysis", "Segmentation"],
+        label=("Experience: Data Analyst at Rebecca Everlene Trust Company, a nonprofit, Oct 2024 to May 2025. "
+               "About 2,000 foundation profiles built, about 8,000 records audited, about 6,300 foundations "
+               "segmented into a 12-month grant pipeline, and grant packages for about 80% of assigned "
+               "foundations submission-ready before the project deadline.")),
+    "citibike": dict(
+        kicker="Featured project", date="Jun – Jul 2026", title="Jersey City Last-Mile Mobility",
+        subtitle="A CitiBike demand and rebalancing analysis",
+        body=("Which stations run out of bikes, and when? Cleaned 95,350 trips in pandas, modeled station flow "
+              "and imbalance in PostgreSQL, mapped all 108 stations in Tableau, and recommended two rebalancing "
+              "routes, one each for Jersey City and Hoboken."),
+        visual=Card.bike_map, extra=Card.ride_length,
+        stats=[("94,689", "trips after cleaning"), ("10", "priority stations"), ("17.8%", "peak daily imbalance")],
+        note=("The station flow, imbalance, and coordinate views are defined once in PostgreSQL and shared by "
+              "the SQL analysis and the Tableau map export."),
+        tags=["PostgreSQL", "Python (pandas)", "Tableau"],
+        label=("Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 trips after cleaning, "
+               "10 priority stations, 17.8% peak daily imbalance. Members average 8 minute rides, casual "
+               "riders 15. Busiest station: Grove St PATH.")),
+    "imdb": dict(
+        kicker="Project", date="Dec 2023 – Apr 2024", title="IMDB Movie Data Analysis",
+        subtitle="A 12-table dimensional warehouse for movie analytics",
+        body=("Loaded ~1M records from 17 heterogeneous sources (SQL tables, JSON and TSV files) with Talend "
+              "into a dimensional warehouse on Azure SQL, then built Tableau dashboards on ratings, revenue, "
+              "genres and release seasons."),
+        visual=lambda card, *box: card.tables("imdb", *box),
+        stats=[("12", "warehouse tables"), ("~8.9M", "warehouse rows"), ("17", "source files")],
+        tags=["E/R Studio", "Talend", "Alteryx", "Azure SQL", "Tableau"],
+        label=("IMDB Movie Data Analysis: about 1 million source records from 17 sources loaded with Talend into "
+               "a 12-table dimensional warehouse of about 8.9 million rows on Azure SQL.")),
+    "food": dict(
+        kicker="Project", date="Oct – Nov 2023", title="California Food Inspections",
+        subtitle="A star schema for food safety inspection analytics",
+        body=("Modeled Sonoma County food facility inspections as a star schema: profiled in Alteryx, loaded "
+              "into Azure SQL with Talend, and visualized in Tableau down to a geographic risk map."),
+        visual=lambda card, *box: card.tables("food", *box),
+        stats=[("5", "tables in star schema"), ("2", "fact tables"), ("3", "dimensions")],
+        tags=["E/R Studio", "Talend", "Alteryx", "Azure SQL", "Tableau"],
+        label=("California Food Inspection Analysis: a 5-table star schema of Sonoma County food facility "
+               "inspections, profiled in Alteryx, loaded into Azure SQL with Talend, visualized in Tableau.")),
+    "tracker": dict(
+        kicker="Side project", badge="100% VIBE CODED", title="Apple Music Release Tracker",
+        subtitle="Catching the releases Apple's own API hides",
+        body=("Apple Music's release alerts kept missing drops, and the culprit turned out to be Apple's own API: "
+              "a 200-result cap was quietly hiding the newest releases from prolific artists. This checks four "
+              "times a day, catches them anyway, and emails me."),
+        visual=Card.email_alert, defs=airmail,
+        stats=[(str(TRACKER["artists"]), "artists watched"), (f'{TRACKER["caught"]:,}', "releases caught"), ("0", "external packages")],
+        note="Built entirely by prompting AI: I directed and tested it.",
+        tags=["Python", "GitHub Actions", "iTunes API", "Gmail SMTP"],
+        label=("Side project, 100% vibe coded: Apple Music Release Tracker, catching the releases Apple's own "
+               f"API hides. Checks four times a day for {TRACKER['artists']} artists and emails new releases; "
+               f"{TRACKER['caught']:,} releases caught so far. No external packages.")),
+}
+
+
+def content(c, key):
+    """Label row, title, subtitle, then text and numbers beside the drawing (desktop) or stacked (mobile)."""
+    spec, x, w, b = CONTENT[key], c.P, c.inner, []
+    s, y = c.label_row(spec["kicker"], spec.get("date", ""), spec.get("badge", "")); b.append(s)
+    s, y = c.title(y, spec["title"]); b.append(s)
+    size, lh, drop = (19, 26, 30) if c.mobile else (21.5, 28, 34)
+    s, y = para(x, y + drop, spec["subtitle"], size, c.t["sub"], "ni", w, lh, 400, 0.15); b.append(s)
+    top = y + (31 if c.mobile else 37)
+    visual, extra = spec.get("visual"), spec.get("extra")
+    beside = visual and not c.mobile
+    column = w - c.VISUAL_W - c.GUTTER if beside else w
+    s, y = para(x, top + 14, spec["body"], 17.5, c.t["text"], "nr", column, 26.5); b.append(s)
+    y += 7
+    if visual and not beside:
+        s, y = visual(c, x, y + 24, w, 0); b.append(s)
+    s, y = (c.stats_list if beside else c.stats_row)(x, y + 24, column, spec["stats"]); b.append(s)
+    if extra:
+        s, y = extra(c, x, y + 26, column); b.append(s)
+    if beside:
+        s, bottom = visual(c, x + column + c.GUTTER, top, c.VISUAL_W, y - top); b.append(s)
+        y = max(y, bottom)
+    if "note" in spec:
+        s, y = c.note(x, y + 26, w, spec["note"]); b.append(s)
+    s, y = c.tags(x, y + 24, w, spec["tags"]); b.append(s)
+    return c.finish("".join(b), y + (30 if c.mobile else 40), spec["label"], spec["defs"](c.t) if "defs" in spec else "")
 
 
 # ---------------------------------------------------------------- header
-def header(t, mobile):
-    heights = [46, 70, 58, 96, 82, 118, 104, 146, 130, 176]
-    if mobile:
-        W, H = MOBILE_W, 372
-        x0, step, bw, base, k = 26, 31, 20, 344, 0.55
-        b = [card(t, W, H)]
-        b.append(eyebrow(t, 24, 46, "Hello, I'm", 0.1))
-        b.append(txt(22, 94, "Kumar Mehul", 40, t["text"], 700, 0.2, extra=' letter-spacing="-1"'))
-        b.append(grad_text(23, 132, "Data Analyst", 30, 700, 0, 1, 0.3, t["grad"], ' letter-spacing="-0.5"'))
-        s, last = para(24, 166, "I turn messy data into decisions people trust.", 15, t["sub"], 312, 21, 0.4)
-        b.append(s)
-        b.append(txt(24, last + 28, "SQL · Python · Tableau · Power BI", 13, t["sub"], 500, 0.5))
-        grid = (16, 236, 328, 116)
-    else:
-        W, H = DESKTOP_W, 330
-        x0, step, bw, base, k = 524, 28, 20, 282, 1.0
-        b = [card(t, W, H)]
-        b.append(eyebrow(t, 56, 104, "Hello, I'm", 0.1))
-        b.append(txt(54, 164, "Kumar Mehul", 60, t["text"], 700, 0.2, extra=' letter-spacing="-1.5"'))
-        b.append(grad_text(55, 216, "Data Analyst", 42, 700, 0, 1, 0.32, t["grad"], ' letter-spacing="-0.8"'))
-        b.append(txt(56, 256, "I turn messy data into decisions people trust.", 16, t["sub"], 400, 0.45))
-        b.append(txt(56, 284, "SQL  ·  Python  ·  Tableau  ·  Power BI", 15, t["sub"], 500, 0.55))
-        grid = (500, 30, 320, 270)
-    gx, gy, gw, gh = grid
-    b.append(f'<rect x="{gx}" y="{gy}" width="{gw}" height="{gh}" fill="url(#dots)"/>')
-    x_end = x0 + 9 * step + bw
-    for i in range(4):
-        y = base - 45 * k * (i + 1)
-        b.append(f'<line x1="{x0-10}" x2="{x_end+10}" y1="{y:.0f}" y2="{y:.0f}" stroke="{t["line"]}" stroke-dasharray="3 5"{anim("f", 0.2)}/>')
-    b.append(f'<line x1="{x0-10}" x2="{x_end+10}" y1="{base}" y2="{base}" stroke="{t["line"]}"/>')
-    pts = []
-    for i, h0 in enumerate(heights):
-        h = h0 * k
-        x = x0 + i * step
-        b.append(f'<rect x="{x}" y="{base-h:.1f}" width="{bw}" height="{h:.1f}" rx="5" fill="url(#bg)"{anim("gy", 0.35 + i*0.07)}/>')
-        pts.append((x + bw / 2, base - h - 16 * max(k, 0.8)))
-    d = "M" + " L".join(f"{x:.1f} {y:.1f}" for x, y in pts)
-    length = sum(math.dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
-    b.append(f'<path d="{d}" fill="none" stroke="{t["text"]}" stroke-width="2.5" stroke-linejoin="round" '
-             f'stroke-linecap="round" {draw_attrs(length, 1.2)}/>')
-    ex, ey = pts[-1]
-    b.append(f'<g{anim("f", 2.5)}><circle cx="{ex}" cy="{ey:.1f}" r="5" fill="{t["bars"][2]}" class="pulse"/>'
-             f'<circle cx="{ex}" cy="{ey:.1f}" r="5.5" fill="{t["bars"][2]}" stroke="{t["card"]}" stroke-width="2"/></g>')
-    defs = (grad_def("bg", x0, x_end, t["bars"]) +
-            f'<pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.1" fill="{t["line"]}"/></pattern>')
-    return svg(W, H, "".join(b), "Kumar Mehul, Data Analyst. SQL, Python, Tableau, Power BI.", defs=defs)
+def header(c):
+    t, m, x, b = c.t, c.mobile, c.P, []
+    size, y = (84, 40) if m else (116, 52)
+    b.append(c.kicker(x, y, "Hello, I'm", "accent"))
+    y += size * (0.86 if m else 0.88)
+    b.append(txt(x - size * 0.03, y, "Kumar", size, t["text"], "nr", 500, 0.12, track=-0.035 * size))
+    y += size * 0.86
+    b.append(txt(x - size * 0.03, y, "Mehul", size, t["text"], "nr", 500, 0.2, track=-0.035 * size))
+    y += 38 if m else 44
+    b.append(rect(x, y - 11, 34, 6, t["claret"]) + c.kicker(x + 46, y, "Data Analyst", "text", 14, 0.3))
+    s, y = para(x, y + (34 if m else 38), "I turn messy data into decisions people trust.", 22 if m else 25, t["text"], "ni",
+                c.inner if m else 330, 28 if m else 31, 400, 0.36); b.append(s)
+    y += 30 if m else 34
+    b.append(c.sans(x, y, "SQL · Python · Tableau · Power BI", 14, "sub", 600, delay=0.45))
+    dw = c.inner + 20 if m else 420
+    dx, dy = (x - 10, y + 24) if m else (c.W - x - dw + 26, 34)
+    s, dh = ride_dial(t, dx, dy, dw, m); b.append(group("f", 0.3, s))
+    mid, ky = dx + dw / 2, dy + dh + (24 if m else 22)
+    keys = [(s, c_, width(s, 12.5, "lf", 600)) for s, c_ in (("Members", "member"), ("Casual riders", "casual"))]
+    kx = mid - (sum(k[2] for k in keys) + 46) / 2
+    for s, colour, kw in keys:
+        b.append(rect(kx, ky - 9.5, 10, 10, t[colour]) + c.sans(kx + 15, ky, s, 12.5, "text", 600))
+        kx += kw + 33
+    b.append(c.italic(mid, ky + 24, "A month of bike trips around the clock.", 16.5, "sub", 0.4, "f", "middle")
+             + c.sans(mid, ky + 44, "The area of each wedge is that hour's rides.", 12.5, anchor="middle"))
+    return c.finish("".join(b), max(ky + 44, y) + (30 if m else 34), ALT["header"])
 
 
 # ---------------------------------------------------------------- buttons (fixed size, fine on any screen)
-def button(t, label, primary):
-    size, h = 15, 40
-    w = round(est(label, size) + 44)
-    fill = t["blue"] if primary else t["chip2"]
-    fg = "#ffffff" if primary else t["chip2_fg"]
-    body = (f'<rect width="{w}" height="{h}" rx="9" fill="{fill}"/>'
-            f'<text x="{w/2}" y="{h/2}" font-size="{size}" font-weight="600" fill="{fg}" text-anchor="middle" dominant-baseline="central">{escape(label)}</text>')
-    return svg(w, h, body, label)
+def button(theme, label, primary):
+    t, s = THEMES[theme], label.upper()
+    w = round(width(s, 12.5, "lf", 700, 0.7) + 26)  # two of these and GitHub's gap fit one line on a phone
+    shape = rect(0, 0, w, 40, t["text"]) if primary else rect(0.75, 0.75, w - 1.5, 38.5, t["bg"], t["text"], ' stroke-width="1.5"')
+    return svg(w, 40, shape + txt(w / 2 + 0.35, 24.6, s, 12.5, t["bg"] if primary else t["text"], "lf", 700, anchor="middle", track=0.7), label)
 
 
-# ---------------------------------------------------------------- terminal
-KW, ID, STR, PUN, PROMPT, KEY, VAL, DIM = "#ff8ac2", "#a9b8ff", "#ffc233", "#ffffff", "#7389ff", "#a9b8ff", "#ffffff", "#839bc8"
+# ---------------------------------------------------------------- about: a SQL query that types itself
+QUERY = [[("SELECT", "claret"), (" *", "text")], [("FROM", "claret"), (" analysts", "text")],
+         [("WHERE", "claret"), (" github = ", "text"), ("'kmehul'", "accent"), (";", "text")]]
 RECORD = [
     ("name", "Kumar Mehul"),
     ("role", "Data Analyst"),
@@ -323,345 +678,50 @@ RECORD = [
 ]
 
 
-def terminal(t, mobile):
-    W = MOBILE_W if mobile else DESKTOP_W
-    size, lh, x0, bar = (13, 21, 16, 38) if mobile else (15, 25, 30, 44)
-    cw = size * 0.6  # nominal monospace advance, used to place the prompt and cursor
-    max_chars = int((W - 2 * x0) / (size * MONO_EM))
-    query = [
-        ("kmehul=# ", [("SELECT", KW), (" *", PUN)]),
-        ("kmehul-# ", [("FROM", KW), ("   analysts", ID)]),
-        ("kmehul-# ", [("WHERE", KW), ("  github ", ID), ("=", PUN), (" 'kmehul'", STR), (";", PUN)]),
-    ]
-    kw = max(len(k) for k, _ in RECORD)
-    rows = []  # (key or "", value) after wrapping long values onto continuation lines
-    for k, v in RECORD:
-        for i, part in enumerate(wrap(v, size, (max_chars - kw - 3) * size * MONO_EM, mono=True)):
-            rows.append((k if i == 0 else "", part))
-    top = bar + 34
-    n_lines = len(query) + 1 + 1 + len(rows) + 1 + 1 + 1
-    H = top + (n_lines - 1) * lh + 22
-    sw = "" if t["term_stroke"] == "none" else f' stroke="{t["term_stroke"]}"'
-    b = [f'<rect x=".5" y=".5" width="{W-1}" height="{H-1:.0f}" rx="16" fill="{t["term"]}"{sw}/>',
-         f'<line x1="0" x2="{W}" y1="{bar}" y2="{bar}" stroke="#ffffff" stroke-opacity=".08"/>']
-    for i, c in enumerate(("#ff5f57", "#febc2e", "#28c840")):
-        b.append(f'<circle cx="{20 + i*19}" cy="{bar/2}" r="5.5" fill="{c}"/>')
-    b.append(f'<text x="{W/2}" y="{bar/2 + 4.5}" font-size="12.5" fill="#8b949e" text-anchor="middle" font-weight="500">psql  ·  about_me</text>')
+def typed_query(c, x, y, lh, size, right):
+    """A cover slides right over each line, one letter at a time, then rests off the card.
 
-    y, clock, per_char = top, 0.5, 0.055
-    for n, (prompt, parts) in enumerate(query):
-        line = "".join(s for s, _ in parts)
-        spans = "".join(f'<tspan fill="{c}">{escape(s)}</tspan>' for s, c in parts)
-        px = x0 + len(prompt) * cw
-        dur = len(line) * per_char
-        mw = len(line) * size * MONO_EM + 10
-        b.append(f'<text x="{x0}" y="{y}" font-size="{size}" class="m f" fill="{PROMPT}" '
-                 f'style="animation-delay:{clock:.2f}s;animation-duration:.01s">{escape(prompt)}</text>')
-        b.append(f'<text x="{px:.1f}" y="{y}" font-size="{size}" class="m" xml:space="preserve">{spans}</text>')
-        # Typing mask: rests outside the card (text visible); the animation starts it over the
-        # text, steps it right one character at a time, then parks it off the card again.
-        b.append(f'<style>@keyframes tm{n}{{from{{transform:translateX(0);animation-timing-function:steps({len(line)},end)}}'
-                 f'99%{{transform:translateX({mw:.1f}px);animation-timing-function:step-end}}to{{transform:translateX({W}px)}}}}</style>'
-                 f'<g transform="translate({W} 0)" style="animation:tm{n} {dur:.2f}s linear {clock:.2f}s both">'
-                 f'<rect x="{px-1:.1f}" y="{y-size-3}" width="{mw:.1f}" height="{size+9}" fill="{t["term"]}"/>'
-                 f'<rect x="{px:.1f}" y="{y-size+1}" width="{cw:.1f}" height="{size+3}" fill="{PROMPT}" opacity="0" '
-                 f'style="animation:cv {dur:.2f}s linear {clock:.2f}s forwards"/></g>')
-        clock += dur + 0.3
-        y += lh
-    y += lh
-    clock += 0.2
-    sep = "-[ RECORD 1 ]" + "-" * max(0, min(max_chars, kw + 3 + 46) - 13)
-    b.append(f'<text x="{x0}" y="{y}" font-size="{size}" class="m f" fill="{DIM}" style="animation-delay:{clock:.2f}s">{sep}</text>')
-    y += lh
-    for k, v in rows:
-        clock += 0.08
-        b.append(f'<text x="{x0}" y="{y}" font-size="{size}" class="m f" xml:space="preserve" style="animation-delay:{clock:.2f}s">'
-                 f'<tspan fill="{KEY}">{escape(k.ljust(kw))}</tspan><tspan fill="{DIM}"> | </tspan><tspan fill="{VAL}">{escape(v)}</tspan></text>')
-        y += lh
-    clock += 0.15
-    b.append(f'<text x="{x0}" y="{y}" font-size="{size}" class="m f" fill="{DIM}" style="animation-delay:{clock:.2f}s">(1 row)</text>')
-    y += lh * 2
-    clock += 0.3
-    b.append(f'<text x="{x0}" y="{y}" font-size="{size}" class="m f" fill="{PROMPT}" style="animation-delay:{clock:.2f}s">kmehul=# </text>')
-    b.append(f'<rect x="{x0 + 9*cw:.1f}" y="{y-size+1}" width="{cw:.1f}" height="{size+3}" fill="{PROMPT}" '
-             f'style="animation:fade .01s {clock:.2f}s both, blink 1.1s step-end {clock:.2f}s infinite"/>')
+    The resting state is the finished query; the clip keeps a moving cover inside the text column.
+    Returns (svg, the time the last line is done).
+    """
+    b, clock = [], 0.5
+    for i, parts in enumerate(QUERY):
+        n = sum(len(s) for s, _ in parts)
+        weight = lambda colour: 600 if colour == "claret" else 400
+        w = sum(width(s, size, "ni", weight(colour)) for s, colour in parts) + 8
+        spans = "".join(f'<tspan class="{cut("ni", size, weight(colour))}" fill="{c.t[colour]}">{escape(s)}</tspan>' for s, colour in parts)
+        yy, dur = y + i * lh, n * 0.05
+        b.append(f'<text x="{num(x)}" y="{num(yy)}" font-size="{num(size)}" xml:space="preserve">{spans}</text>'
+                 f'<style>@keyframes type{i}{{from{{transform:translateX(0);animation-timing-function:steps({n},end)}}'
+                 f'99%{{transform:translateX({w:.1f}px);animation-timing-function:step-end}}to{{transform:translateX({c.W}px)}}}}</style>'
+                 f'<g transform="translate({c.W} 0)" style="animation:type{i} {dur:.2f}s linear {clock:.2f}s both">'
+                 f'{rect(x - 1, yy - size - 2, w, size + 9, c.t["bg"])}</g>')
+        clock += dur + 0.15
+    clip = rect(x - 2, y - size - 4, right - x + 2, lh * len(QUERY) + 12)
+    return f'<clipPath id="column">{clip}</clipPath><g clip-path="url(#column)">{"".join(b)}</g>', clock
+
+
+def about(c):
+    t, m, x, b = c.t, c.mobile, c.P, []
+    y = 42 if m else 50
+    b.append(c.kicker(x, y, "psql · about_me"))
+    size, lh, first = (27, 35, y + 46) if m else (27.5, 38, y + 58)
+    s, clock = typed_query(c, x, first, lh, size, c.W if m else x + 330); b.append(s)
+    x, y = (x, first + 2 * lh + 28) if m else (x + 330, y + 22)
+    w, key_w, size = c.W - c.P - x, 92 if m else 104, 18 if m else 18.5
+    b.append(c.rule(x, y, w))
+    y += 1
+    for i, (k, v) in enumerate(RECORD):
+        lines = wrap(v, size, w - key_w, "nr", 500)
+        if i:
+            b.append(c.rule(x, y, w, "line"))
+        b.append(group("f", clock + 0.1 + i * 0.07, txt(x, y + 27, k, 13, t["sub"], "lf", 600)
+                       + "".join(txt(x + key_w, y + 28 + j * 23, s, size, t["text"], "nr", 500) for j, s in enumerate(lines))))
+        y += 43 + 23 * (len(lines) - 1)
+    b.append(c.rule(x, y, w) + c.italic(x, y + 25, "(1 row)", 16, "sub", clock + 0.7, "f"))
     label = ("psql query: SELECT * FROM analysts WHERE github = 'kmehul'. Result: " +
              "; ".join(f"{k}: {v}" for k, v in RECORD))
-    return svg(W, H, "".join(b), label)
-
-
-# ---------------------------------------------------------------- shared card template
-# Every content card is built from the same parts in the same order, at both widths:
-#   label row (category left, date or badge right) / title / subtitle /
-#   body text, with the card's visual beside it on desktop and directly below it on mobile /
-#   stats strip / optional note / tags.
-# Type sizes and spacing are identical at both widths: the mobile card is the desktop
-# card reflowed into one column, not a different design.
-
-TITLE, SUB, BODY, BODY_LH = 28, 16, 15, 23
-VISUAL_W = 340  # desktop width of the visual column
-
-
-def pad(mobile):
-    return 22 if mobile else 44
-
-
-def stat_strip(t, x, y, w, stats, delay):
-    """Three numbers in one panel, separated by hairlines. Returns (svg, bottom edge)."""
-    n = len(stats)
-    colw = w / n
-    inset = 16
-    # Number size fits a six-character figure ("94,689") in the column, so every strip at a
-    # given width uses the same size.
-    num = min(24, round((colw - inset - 10) / (6 * 0.64)))
-    labels = [wrap(l, 12.5, colw - inset - 8) for _, l in stats]
-    h = 62 + 16 * (max(len(l) for l in labels) - 1) + 18
-    out = [f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="16" fill="{t["chip"]}"{anim("a", delay)}/>']
-    for i, ((figure, _), lab) in enumerate(zip(stats, labels)):
-        cx = x + i * colw
-        if i:
-            out.append(f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{y+16}" y2="{y+h-16}" stroke="{t["line"]}"{anim("f", delay)}/>')
-        out.append(grad_text(cx + inset, y + 38, figure, num, 700, *band(i, n), delay + 0.05 + i * 0.06, t["grad"], ' letter-spacing="-0.5"'))
-        out += [txt(cx + inset, y + 60 + j * 16, s, 12.5, t["sub"], 400, delay + 0.05 + i * 0.06) for j, s in enumerate(lab)]
-    return "".join(out), y + h
-
-
-def callout(t, x, y, w, s, delay):
-    """A quote block: tinted panel with a 3px blurple rule on the left. Returns (svg, bottom edge)."""
-    lines = wrap(s, 13.5, w - 44)
-    h = 30 + 20 * (len(lines) - 1) + 14
-    path = f'M{x} {y}H{x + w - 10}a10 10 0 0 1 10 10V{y + h - 10}a10 10 0 0 1 -10 10H{x}Z'
-    out = [f'<g{anim("a", delay)}><path d="{path}" fill="{t["tint"]}"/>',
-           f'<rect x="{x}" y="{y}" width="3" height="{h}" fill="{t["blue"]}"/>']
-    out += [f'<text x="{x + 22}" y="{y + 26 + i * 20}" font-size="13.5" fill="{t["text"]}">{escape(l)}</text>'
-            for i, l in enumerate(lines)]
-    return "".join(out) + "</g>", y + h
-
-
-def vibe_badge(x, y, delay):
-    return (f'<g{anim("a", delay)}><rect x="{x}" y="{y}" width="140" height="24" rx="6" fill="url(#vg)"/>'
-            f'<text x="{x+70}" y="{y+12}" font-size="11" font-weight="700" fill="#fff" text-anchor="middle" '
-            f'letter-spacing="0.6" dominant-baseline="central">100% VIBE CODED</text></g>')
-
-
-VIBE_GRAD = diag_grad("vg", VIBE_STOPS)
-
-
-def label_row(t, W, P, y, left, right=None, badge=False):
-    out = [eyebrow(t, P, y, left, 0.05)]
-    if badge:
-        out.append(vibe_badge(W - P - 140, y - 16, 0.1))
-    elif right:
-        out.append(txt(W - P, y, right, 13, t["sub"], 500, 0.05, "end"))
-    return "".join(out)
-
-
-def content_card(t, mobile, spec, label, defs=""):
-    W, P = (MOBILE_W if mobile else DESKTOP_W), pad(mobile)
-    inner = W - 2 * P
-    b = [label_row(t, W, P, 50, spec["eyebrow"], spec.get("date"), spec.get("badge", False))]
-    s, y = title(t, P, 92, spec["title"], TITLE, inner, 0.1); b.append(s)
-    s, y = para(P, y + 28, spec["subtitle"], SUB, t["sub"], inner, 22, 0.15, 500); b.append(s)
-    top = y + 36
-    visual = spec.get("visual")
-    if visual and not mobile:
-        colw = inner - VISUAL_W - 32
-        s, yl = para(P, top, spec["body"], BODY, t["text"], colw, BODY_LH, 0.2); b.append(s)
-        vs, vh = visual(t, W - P - VISUAL_W, top - 18, VISUAL_W, 0.3); b.append(vs)
-        y = max(yl + 8, top - 18 + vh)
-    else:
-        s, yl = para(P, top, spec["body"], BODY, t["text"], inner, BODY_LH, 0.2); b.append(s)
-        y = yl + 8
-        if visual:
-            vs, vh = visual(t, P, y + 22, inner, 0.3); b.append(vs)
-            y += 22 + vh
-    s, y = stat_strip(t, P, y + 24, inner, spec["stats"], 0.45); b.append(s)
-    if spec.get("note"):
-        s, y = callout(t, P, y + 14, inner, spec["note"], 0.6); b.append(s)
-    if spec.get("tags"):
-        s, y = chips(t, P, y + 20, spec["tags"], 0.7, inner); b.append(s)
-    H = y + (24 if mobile else 36)
-    return svg(W, H, card(t, W, H) + "".join(b), label, defs=defs)
-
-
-# ---------------------------------------------------------------- visuals (each takes a width)
-def ride_panel(t, px, py, pw, delay):
-    """Average ride length, from the project's Findings: members 8 min, casual 15 min."""
-    ph = 226
-    b = [None, txt(px + 20, py + 34, "Average ride length", 14, t["text"], 600, delay + 0.05)]
-    s, sub_end = para(px + 20, py + 54, "Members commute; casual riders linger.", 12.5, t["sub"], pw - 40, 16, delay + 0.08)
-    b.append(s)
-    extra = sub_end - (py + 54)  # 0 when the subtitle fits on one line
-    ph += extra
-    b[0] = f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="16" fill="{t["chip"]}"{anim("a", delay)}/>'
-    oy = py + extra
-    scale = (pw - 40 - 64) / 15
-    for i, (who, mins, col) in enumerate((("Member", 8, t["member"]), ("Casual", 15, t["casual"]))):
-        ly = oy + 90 + i * 50
-        b.append(txt(px + 20, ly, who, 13, t["sub"], 500, delay + 0.15))
-        b.append(f'<rect x="{px+20}" y="{ly+8}" width="{mins*scale:.0f}" height="22" rx="6" fill="{col}"{anim("gx", delay + 0.3 + i*0.15)}/>')
-        b.append(txt(px + 28 + mins * scale, ly + 25, f"{mins} min", 14, t["text"], 700, delay + 0.9 + i * 0.15))
-    b.append(f'<line x1="{px+20}" x2="{px+pw-20}" y1="{oy+180}" y2="{oy+180}" stroke="{t["line"]}"/>')
-    b.append(txt(px + 20, oy + 206, "Busiest station", 13, t["sub"], 500, delay + 0.3))
-    b.append(txt(px + pw - 20, oy + 206, "Grove St PATH", 14, t["text"], 700, delay + 0.3, "end"))
-    return "".join(b), ph
-
-
-def schema_visual(facts, left, right):
-    def draw(t, x, y, w, delay):
-        h = 168
-        out = [f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="16" fill="{t["chip"]}"{anim("a", delay)}/>']
-        cx, cy = x + w / 2, y + h / 2
-        p, ph, fs = 14, 24, 10
-        dw = max(len(n) for n in left + right) * fs * MONO_EM + 14
-        fw = max(len(n) for n in facts) * fs * MONO_EM + 18
-        if 2 * dw + fw + 2 * p + 16 > w:  # too wide: shrink the type to fit
-            k = (w - 2 * p - 16) / (2 * dw + fw)
-            dw, fw, fs = dw * k, fw * k, round(fs * k, 1)
-        fy0 = cy - (len(facts) * ph + (len(facts) - 1) * 10) / 2
-
-        def col(names, side):
-            n, span = len(names), h - 2 * p - ph
-            return [((x + p) if side == "l" else (x + w - p - dw),
-                     y + p + (span * i / (n - 1) if n > 1 else span / 2), nm) for i, nm in enumerate(names)]
-        dims = col(left, "l") + col(right, "r")
-        for i, (xx, yy, nm) in enumerate(dims):
-            left_side = xx < cx
-            sx = xx + dw if left_side else xx
-            tx = cx - fw / 2 if left_side else cx + fw / 2
-            ln = abs(tx - sx) + abs(cy - (yy + ph / 2)) * 1.1
-            out.append(f'<path d="M{sx:.1f} {yy+ph/2:.1f} C{(sx+tx)/2:.1f} {yy+ph/2:.1f} {(sx+tx)/2:.1f} {cy:.1f} {tx:.1f} {cy:.1f}" '
-                       f'fill="none" stroke="{t["line"]}" stroke-width="1.5" {draw_attrs(ln, delay + 0.4 + i*0.06, 0.8)}/>')
-        for i, (xx, yy, nm) in enumerate(dims):
-            out.append(f'<g{anim("a", delay + 0.2 + i*0.06)}><rect x="{xx:.1f}" y="{yy:.1f}" width="{dw:.1f}" height="{ph}" rx="7" '
-                       f'fill="{t["card"]}" stroke="{t["line"]}"/><text x="{xx+dw/2:.1f}" y="{yy+ph/2:.1f}" dominant-baseline="central" '
-                       f'font-size="{fs}" class="m" fill="{t["sub"]}" text-anchor="middle">{nm}</text></g>')
-        for i, nm in enumerate(facts):
-            yy = fy0 + i * (ph + 10)
-            out.append(f'<g{anim("a", delay + 0.1 + i*0.08)}><rect x="{cx-fw/2:.1f}" y="{yy:.1f}" width="{fw:.1f}" height="{ph}" rx="7" '
-                       f'fill="url(#sg)"/><text x="{cx:.1f}" y="{yy+ph/2:.1f}" dominant-baseline="central" font-size="{fs}" class="m" '
-                       f'font-weight="600" fill="#ffffff" text-anchor="middle">{nm}</text></g>')
-        return "".join(out), h
-    return draw
-
-
-def notification(t, x, y, w, app, head, body, delay):
-    return (f'<g{anim("a", delay)}><rect x="{x}" y="{y}" width="{w}" height="68" rx="16" fill="{t["chip"]}" stroke="{t["line"]}"/>'
-            f'<rect x="{x+14}" y="{y+16}" width="36" height="36" rx="9" fill="url(#vg)"/>'
-            f'<path d="M{x+28} {y+41} V{y+25} L{x+38} {y+23} V{y+39}" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>'
-            f'<circle cx="{x+25.5}" cy="{y+41}" r="2.8" fill="#fff"/><circle cx="{x+35.5}" cy="{y+39}" r="2.8" fill="#fff"/>'
-            f'<text x="{x+62}" y="{y+29}" font-size="13" font-weight="600" fill="{t["text"]}">{escape(head)}</text>'
-            f'<text x="{x+w-14}" y="{y+29}" font-size="11" fill="{t["sub"]}" text-anchor="end">{app} · now</text>'
-            f'<text x="{x+62}" y="{y+49}" font-size="12" fill="{t["sub"]}">{escape(body)}</text></g>')
-
-
-CHECK_TIMES = ["00:17", "06:23", "12:11", "18:07"]  # the tracker's cron, in IST
-
-
-def email_alert(t, x, y, w, delay):
-    """The email a release triggers, above the four daily check times."""
-    out = [notification(t, x, y, w, "Gmail", "New release", "Out now on Apple Music", delay)]
-    py, ph = y + 80, 84
-    out.append(f'<rect x="{x}" y="{py}" width="{w}" height="{ph}" rx="16" fill="{t["chip"]}"{anim("a", delay + 0.2)}/>')
-    out.append(txt(x + 16, py + 26, "Checks daily, IST", 12.5, t["sub"], 500, delay + 0.25))
-    gap = 8
-    pw = (w - 32 - gap * (len(CHECK_TIMES) - 1)) / len(CHECK_TIMES)
-    for i, hhmm in enumerate(CHECK_TIMES):
-        px = x + 16 + i * (pw + gap)
-        out.append(f'<g{anim("a", delay + 0.3 + i * 0.06)}><rect x="{px:.1f}" y="{py+40}" width="{pw:.1f}" height="28" rx="6" '
-                   f'fill="{t["card"]}" stroke="{t["line"]}"/><text x="{px + pw/2:.1f}" y="{py+54}" font-size="12.5" '
-                   f'font-weight="600" class="m" fill="{t["text"]}" text-anchor="middle" dominant-baseline="central">{hhmm}</text></g>')
-    return "".join(out), 80 + ph
-
-
-# ---------------------------------------------------------------- the cards
-def experience(t, mobile):
-    spec = dict(
-        eyebrow="Experience", date="Oct 2024 – May 2025", title="Data Analyst",
-        subtitle="Rebecca Everlene Trust Company (Nonprofit)\u00a0· Chicago, USA (Remote)",
-        body=("Built structured Google Sheets profiles for ~2,000 grant-making foundations tracked as prospective "
-              "funders, extracting data from IRS 990 filings and foundation websites. Ran a missing-data gap "
-              "analysis across the full foundation dataset."),
-        stats=[("~8,000", "records audited"), ("~6,300", "foundations segmented"), ("~80%", "of assigned packages ready early")],
-        tags=["Data extraction", "Data quality", "Gap analysis", "Segmentation"])
-    return content_card(t, mobile, spec,
-                        "Experience: Data Analyst at Rebecca Everlene Trust Company, a nonprofit, Oct 2024 to May 2025. "
-                        "About 2,000 foundation profiles built, about 8,000 records audited, about 6,300 foundations "
-                        "segmented into a 12-month grant pipeline, and grant packages for about 80% of assigned "
-                        "foundations submission-ready before the project deadline.")
-
-
-def citibike(t, mobile):
-    spec = dict(
-        eyebrow="Featured project", date="Jun – Jul 2026", title="Jersey City Last-Mile Mobility",
-        subtitle="A CitiBike demand and rebalancing analysis",
-        body=("Which stations run out of bikes, and when? Cleaned 95,350 trips in pandas, modeled station flow "
-              "and imbalance in PostgreSQL, mapped all 108 stations in Tableau, and recommended two rebalancing "
-              "routes, one each for Jersey City and Hoboken."),
-        visual=ride_panel,
-        stats=[("94,689", "trips after cleaning"), ("10", "priority stations"), ("17.8%", "peak daily imbalance")],
-        note=("The station flow, imbalance, and coordinate views are defined once in PostgreSQL and shared by "
-              "the SQL analysis and the Tableau map export."),
-        tags=["PostgreSQL", "Python (pandas)", "Tableau"])
-    return content_card(t, mobile, spec,
-                        "Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 trips after cleaning, "
-                        "10 priority stations, 17.8% peak daily imbalance. Members average 8 minute rides, casual "
-                        "riders 15. Busiest station: Grove St PATH.")
-
-
-PROJECTS = {
-    "imdb": dict(
-        eyebrow="Project", date="Dec 2023 – Apr 2024", title="IMDB Movie Data Analysis",
-        subtitle="A 12-table dimensional warehouse for movie analytics",
-        body=("Loaded ~1M records from 17 heterogeneous sources (SQL tables, JSON and TSV files) with Talend "
-              "into a dimensional warehouse on Azure SQL, then built Tableau dashboards on ratings, revenue, "
-              "genres and release seasons."),
-        visual=schema_visual(["fct_ratings", "fct_movierevenue"],
-                             ["dim_movies", "dim_person", "dim_genre"], ["dim_region", "dim_date", "dim_profession"]),
-        stats=[("12", "warehouse tables"), ("~8.9M", "warehouse rows"), ("17", "source files")],
-        tags=["E/R Studio", "Talend", "Alteryx", "Azure SQL", "Tableau"],
-        label=("IMDB Movie Data Analysis: about 1 million source records from 17 sources loaded with Talend into "
-               "a 12-table dimensional warehouse of about 8.9 million rows on Azure SQL.")),
-    "food": dict(
-        eyebrow="Project", date="Oct – Nov 2023", title="California Food Inspections",
-        subtitle="A star schema for food safety inspection analytics",
-        body=("Modeled Sonoma County food facility inspections as a star schema: profiled in Alteryx, loaded "
-              "into Azure SQL with Talend, and visualized in Tableau down to a geographic risk map."),
-        visual=schema_visual(["fct_inspection", "fct_insp_violation"], ["dim_business", "dim_date"], ["dim_violation"]),
-        stats=[("5", "tables in star schema"), ("2", "fact tables"), ("3", "dimensions")],
-        tags=["E/R Studio", "Talend", "Alteryx", "Azure SQL", "Tableau"],
-        label=("California Food Inspection Analysis: a 5-table star schema of Sonoma County food facility "
-               "inspections, profiled in Alteryx, loaded into Azure SQL with Talend, visualized in Tableau.")),
-}
-
-
-# Gradient mapped to each box rather than the card, so fact tables look the same at both widths.
-BOX_GRAD = (f'<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="{BOX_STOPS[0]}"/>'
-            f'<stop offset="1" stop-color="{BOX_STOPS[1]}"/></linearGradient>')
-
-
-def project(t, key, mobile):
-    p = PROJECTS[key]
-    return content_card(t, mobile, p, p["label"], defs=BOX_GRAD)
-
-
-def tracker(t, mobile):
-    spec = dict(
-        eyebrow="Side project", badge=True, title="Apple Music Release Tracker",
-        subtitle="Catching the releases Apple's own API hides",
-        body=("Apple Music's release alerts kept missing drops, and the culprit turned out to be Apple's own API: "
-              "a 200-result cap was quietly hiding the newest releases from prolific artists. This checks four "
-              "times a day, catches them anyway, and emails me."),
-        visual=email_alert,
-        stats=[(str(TRACKER["artists"]), "artists watched"), (f'{TRACKER["caught"]:,}', "releases caught"),
-               ("0", "external packages")],
-        note="Built entirely by prompting AI: I directed and tested it.",
-        tags=["Python", "GitHub Actions", "iTunes API", "Gmail SMTP"])
-    return content_card(t, mobile, spec,
-                        "Side project, 100% vibe coded: Apple Music Release Tracker, catching the releases Apple's own "
-                        f"API hides. Checks four times a day for {TRACKER['artists']} artists and emails new releases; "
-                        f"{TRACKER['caught']:,} releases caught so far. No external packages.",
-                        defs=VIBE_GRAD)
+    return c.finish("".join(b), y + 25 + (28 if m else 34), label)
 
 
 # ---------------------------------------------------------------- toolkit
@@ -670,86 +730,74 @@ TOOLS = [("Query & code", ["SQL", "Python", "pandas", "matplotlib", "seaborn"]),
          ("Databases", ["PostgreSQL", "SQL Server", "Azure SQL", "MySQL"]),
          ("Prep & modeling", ["Alteryx", "Talend", "E/R Studio"]),
          ("BI & visualization", ["Tableau", "Power BI", "Google Sheets"])]
-TOOLS = [(head, [(name, RIBBON[i]) for name in items]) for i, (head, items) in enumerate(TOOLS)]
 
 
-def tool_chip(t, x, y, w, name, colr, delay):
-    """Pill with a coloured dot and a label, centred together as one line of text.
-
-    dominant-baseline is repeated on each tspan: Safari follows SVG 1.1, where it is not
-    inherited, so without this the tspans fall back to the alphabetic baseline and sit high.
-    """
-    c = 'dominant-baseline="central"'
-    return (f'<g{anim("a", delay)}><rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="34" rx="8" fill="{t["chip"]}"/>'
-            f'<text x="{x + w/2:.1f}" y="{y+17}" font-size="13.5" font-weight="500" fill="{t["text"]}" '
-            f'text-anchor="middle" {c}><tspan fill="{colr}" font-size="15" {c}>●</tspan>'
-            f'<tspan dx="7" {c}>{escape(name)}</tspan></text></g>')
-
-
-def toolkit(t, mobile):
-    W, P = (MOBILE_W if mobile else DESKTOP_W), pad(mobile)
-    inner = W - 2 * P
-    b = [label_row(t, W, P, 50, "Toolkit", "Built with, shipped with")]
-    s, y = title(t, P, 92, "From raw data to dashboards", TITLE, inner, 0.1); b.append(s)
-    y += 20
-    head_w = 0 if mobile else 190  # desktop: group name in its own column
-    k = 0
-    for i, (head, items) in enumerate(TOOLS):
-        y += 22 if i == 0 else 34
-        b.append(txt(P, y + (0 if mobile else 26), head, 13, t["sub"], 600, 0.15 + k * 0.03))
-        cx0 = P + head_w
-        cx, cy = cx0, y + (12 if mobile else 4)
-        for name, colr in items:
-            w = est(name, 13.5) + 46
-            if cx > cx0 and cx + w > P + inner:
-                cx, cy = cx0, cy + 42
-            b.append(tool_chip(t, cx, cy, w, name, colr, 0.2 + k * 0.04))
-            cx += w + 8
-            k += 1
-        y = cy + 34
-    H = y + (24 if mobile else 36)
-    return svg(W, H, card(t, W, H) + "".join(b),
-               "Toolkit. " + ". ".join(f"{h}: " + ", ".join(n for n, _ in it) for h, it in TOOLS) + ".")
+def toolkit(c):
+    s, y = c.label_row("Toolkit", "Built with, shipped with")
+    b = [s]
+    s, y = c.title(y, "From raw data to dashboards"); b.append(s)
+    y += 30
+    cols = 2 if c.mobile else 4
+    cw = c.inner / cols
+    for r in range(0, len(TOOLS), cols):
+        row = TOOLS[r:r + cols]
+        h = 44 + max(len(names) for _, names in row) * 30 + 16
+        b.append(c.rule(c.P, y, c.inner))
+        for i, (head, names) in enumerate(row):
+            x, d = c.P + i * cw, 0.2 + (r + i) * 0.08
+            if i:
+                b.append(rect(x, y + 16, 1, h - 26, c.t["line"]))
+                x += 16
+            b.append(c.sans(x, y + 31, head, 13.5, "accent", 700, delay=d))
+            b += [txt(x, y + 62 + j * 30, s, 21, c.t["text"], "nr", 500, d + 0.05 + j * 0.03, track=-0.1) for j, s in enumerate(names)]
+        y += h
+    return c.finish("".join(b), y + (16 if c.mobile else 26),
+                    "Toolkit. " + ". ".join(f"{h}: " + ", ".join(names) for h, names in TOOLS) + ".")
 
 
 # ---------------------------------------------------------------- education
 EDU = [("Sep 2022 – May 2024", "MS, Information Systems", "Northeastern University", "Boston, USA"),
        ("Jul 2016 – May 2020", "B.Tech, Information Technology", "SRM Institute of Science and Technology", "Chennai, India")]
+STUDY = [("B.Tech", "accent", 2016 + 6 / 12, 2020 + 5 / 12), ("MS", "claret", 2022 + 8 / 12, 2024 + 5 / 12)]  # the same dates, as years
 
 
-def education(t, mobile):
-    W, P = (MOBILE_W if mobile else DESKTOP_W), pad(mobile)
-    inner = W - 2 * P
-    b = [label_row(t, W, P, 50, "Education")]
-    s, y = title(t, P, 92, "Information systems and IT", TITLE, inner, 0.1); b.append(s)
-    lx, tx = P + 6, P + 30
+def education(c):
+    t, m, x, w = c.t, c.mobile, c.P, c.inner
+    s, y = c.label_row("Education")
+    b = [s]
+    s, y = c.title(y, "Information systems and IT"); b.append(s)
+    y += 62  # a ruled line of years; each degree sits on it as a heavy bar
+
+    def at(year):
+        return x + w * (year - 2016) / 9
+    for i, (degree, colour, start, end) in enumerate(STUDY):
+        b.append(c.italic(at(start), y - 20, degree, 19, delay=0.4 + i * 0.25, cls="f", weight=500)
+                 + rect(at(start), y - 12, at(end) - at(start), 12, t[colour], extra=anim("gx", 0.35 + i * 0.25)))
+    b.append(c.rule(x, y, w))
+    for year in range(2016, 2026):
+        b.append(rect(at(year) - (year == 2025), y, 1, 7, t["rule"]))
+        if year < 2025:
+            b.append(c.sans(at(year + 0.5), y + 21, f"\u2019{year % 100}" if m else str(year), 12 if m else 12.5, anchor="middle", delay=0.3))
     y += 44
-    ys = []
-    for i, (when, deg, school, place) in enumerate(EDU):
-        d = 0.3 + i * 0.25
-        ys.append(y - 4)
-        b.append(eyebrow(t, tx, y, when, d))
-        s, yy = para(tx, y + 30, deg, 20, t["text"], W - tx - P, 24, d + 0.05, 700); b.append(s)
-        s, yy = para(tx, yy + 25, school, SUB, t["text"], W - tx - P, 21, d + 0.1, 500); b.append(s)
-        b.append(txt(tx, yy + 22, place, 13, t["sub"], 400, d + 0.15))
-        y = yy + 22 + 44
-    H = y - 44 + (24 if mobile else 36)
-    ln = ys[-1] - ys[0]
-    b.insert(1, f'<line x1="{lx}" x2="{lx}" y1="{ys[0]}" y2="{ys[-1]}" stroke="url(#vline)" stroke-width="2" {draw_attrs(ln, 0.2)}/>')
-    for i, yy in enumerate(ys):
-        b.append(f'<circle cx="{lx}" cy="{yy}" r="6" fill="{t["grad"][i*2]}" stroke="{t["card"]}" stroke-width="3"{anim("f", 0.3 + i*0.25)}/>')
-    defs = (f'<linearGradient id="vline" gradientUnits="userSpaceOnUse" x1="0" y1="{ys[0]}" x2="0" y2="{ys[-1]}">'
-            f'<stop offset="0" stop-color="{t["grad"][0]}"/><stop offset="1" stop-color="{t["grad"][2]}"/></linearGradient>')
-    return svg(W, H, card(t, W, H) + "".join(b),
-               "Education: MS Information Systems, Northeastern University, 2022 to 2024. "
-               "B.Tech Information Technology, SRM Institute of Science and Technology, 2016 to 2020.",
-               defs=defs)
+    top = y
+    for i, (when, degree, school, place) in enumerate(EDU):
+        d, cx, cw = 0.5 + i * 0.1, x, w
+        if not m:
+            cx, cw = x + i * (w / 2 + 24), w / 2 - 24
+        b.append(c.rule(x, top, w) if m or not i else rect(x + w / 2, top + 18, 1, 118, t["line"]))
+        b.append(c.sans(cx, top + 33, when, 13, "claret", 700, delay=d, track=0.2))
+        s, z = para(cx, top + 65, degree, 25 if m else 23.5, t["text"], "nr", cw, 29, 600, d + 0.04, -0.3); b.append(s)
+        s, z = para(cx, z + 28, school, 18.5, t["text"], "ni", cw, 24, 400, d + 0.08); b.append(s)
+        b.append(c.sans(cx, z + 25, place, 13.5, delay=d + 0.1))
+        y = max(y, z + 25)
+        if m:
+            top = y + 26
+    return c.finish("".join(b), y + (32 if m else 42), ALT["education"])
 
 
 # ---------------------------------------------------------------- README
-CARDS = {"header": header, "about": terminal, "experience": experience, "citibike": citibike,
-         "imdb": lambda t, m: project(t, "imdb", m), "food": lambda t, m: project(t, "food", m),
-         "tracker": tracker, "toolkit": toolkit, "education": education}
+CARDS = {"header": header, "about": about, **{key: lambda c, key=key: content(c, key) for key in CONTENT},
+         "toolkit": toolkit, "education": education}
 BUTTONS = {"linkedin": ("LinkedIn", True), "portfolio": ("Portfolio", False), "email": ("Email", False),
            "dashboard": ("Live dashboard", True), "repo": ("View repository", False)}
 LINKS = {"linkedin": "https://linkedin.com/in/kmehul992", "portfolio": "https://kmehul.github.io",
@@ -769,10 +817,10 @@ ALT = {
                   "foundations submission-ready before the project deadline.",
     "citibike": "Featured project: Jersey City Last-Mile Mobility, a CitiBike analysis. 94,689 trips after cleaning, "
                 "10 priority stations, 17.8% peak daily imbalance.",
-    "imdb": PROJECTS["imdb"]["label"], "food": PROJECTS["food"]["label"],
+    "imdb": CONTENT["imdb"]["label"], "food": CONTENT["food"]["label"],
     "tracker": "Side project, 100% vibe coded: Apple Music Release Tracker, catching the releases Apple's own API "
                f"hides. Checks four times a day for {TRACKER['artists']} artists and emails new releases.",
-    "toolkit": "Toolkit: " + ", ".join(n for _, it in TOOLS for n, _ in it) + ".",
+    "toolkit": "Toolkit: " + ", ".join(name for _, names in TOOLS for name in names) + ".",
     "education": "Education: MS Information Systems, Northeastern University, 2022 to 2024. B.Tech Information "
                  "Technology, SRM Institute of Science and Technology, 2016 to 2020.",
 }
@@ -812,12 +860,12 @@ def main():
     for old in list(OUT.glob("*.svg")) + list((OUT / "m").glob("*.svg")):
         old.unlink()
     (OUT / "m").mkdir(parents=True, exist_ok=True)
-    for theme, t in THEMES.items():
-        for name, fn in CARDS.items():
-            (OUT / f"{name}-{theme}.svg").write_text(fn(t, False))
-            (OUT / "m" / f"{name}-{theme}.svg").write_text(fn(t, True))
+    for theme in THEMES:
+        for name, draw in CARDS.items():
+            (OUT / f"{name}-{theme}.svg").write_text(draw(Card(theme, False)))
+            (OUT / "m" / f"{name}-{theme}.svg").write_text(draw(Card(theme, True)))
         for slug, (label, primary) in BUTTONS.items():
-            (OUT / f"btn-{slug}-{theme}.svg").write_text(button(t, label, primary))
+            (OUT / f"btn-{slug}-{theme}.svg").write_text(button(theme, label, primary))
     (ROOT / "README.md").write_text(readme())
     print("wrote", len(list(OUT.rglob("*.svg"))), "SVGs and README.md")
 
